@@ -22,6 +22,7 @@ use crate::{
 const RED: Color32 = Color32::from_rgb(220, 80, 70);
 const AMBER: Color32 = Color32::from_rgb(220, 160, 50);
 const GREEN: Color32 = Color32::from_rgb(70, 180, 100);
+const TAB_HEIGHT: f32 = 30.0;
 
 enum Status {
     Connecting,
@@ -442,6 +443,7 @@ impl App {
         let ctx = ui.ctx().clone();
         let (mut select, mut close) = (None, None);
         ui.horizontal(|ui| {
+            ui.set_min_height(TAB_HEIGHT);
             if ui.selectable_label(self.show_list, "清單").on_hover_text("顯示或隱藏連線清單").clicked() {
                 self.show_list = !self.show_list;
             }
@@ -465,21 +467,22 @@ impl App {
                 }
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                     egui::ScrollArea::horizontal().show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.x = 3.0;
                         for (i, tab) in self.tabs.iter().enumerate() {
-                            let color = match tab.status {
-                                Status::Connected => GREEN,
-                                Status::Connecting | Status::Reconnecting(..) => AMBER,
-                                Status::Ended(_) => RED,
+                            let (color, state) = match tab.status {
+                                Status::Connected => (GREEN, "已連線"),
+                                Status::Connecting | Status::Reconnecting(..) => (AMBER, "連線中"),
+                                Status::Ended(_) => (RED, "已中斷"),
                             };
-                            ui.label(RichText::new("●").color(color).small());
-                            let r = ui.selectable_label(i == self.active, &tab.conn.name);
+                            let (r, x) = ui.push_id(tab.key, |ui| tab_button(ui, &tab.conn.name, color, i == self.active)).inner;
                             if r.clicked() {
                                 select = Some(i);
                             }
-                            if ui.small_button("×").on_hover_text("中斷並關閉分頁").clicked() || r.middle_clicked() {
+                            if x.clicked() || r.middle_clicked() {
                                 close = Some(i);
                             }
-                            ui.separator();
+                            r.on_hover_text(format!("{}\n{}:{}　{state}", tab.conn.name, tab.conn.host, tab.conn.port));
+                            x.on_hover_text("中斷並關閉分頁");
                         }
                     });
                 });
@@ -888,6 +891,58 @@ impl App {
     }
 }
 
+/// 畫一個分頁，回傳 (分頁, 關閉鈕) 的回應。
+fn tab_button(ui: &mut egui::Ui, name: &str, status: Color32, active: bool) -> (egui::Response, egui::Response) {
+    const MAX_TEXT: f32 = 180.0;
+    const TEXT_LEFT: f32 = 24.0;
+    const CLOSE: f32 = 18.0;
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    // 過長的名稱以 … 截斷，完整名稱在提示文字中
+    let mut job = egui::text::LayoutJob::simple_singleline(name.to_owned(), font, Color32::PLACEHOLDER);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(MAX_TEXT);
+    let text = ui.painter().layout_job(job);
+    let width = (TEXT_LEFT + text.size().x + 8.0 + CLOSE + 7.0).max(110.0);
+    let (rect, tab) = ui.allocate_exact_size(egui::vec2(width, TAB_HEIGHT), egui::Sense::click());
+    let close_rect = egui::Rect::from_center_size(egui::pos2(rect.right() - 7.0 - CLOSE / 2.0, rect.center().y), egui::Vec2::splat(CLOSE));
+    // 後註冊的關閉鈕在上層，點它不會同時選取分頁
+    let close = ui.interact(close_rect, tab.id.with("close"), egui::Sense::click());
+    tab.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, true, active, name));
+    close.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("關閉 {name}")));
+
+    let v = ui.visuals();
+    let p = ui.painter();
+    let hovered = tab.hovered() || close.hovered();
+    let fill = if active {
+        v.widgets.hovered.weak_bg_fill
+    } else if hovered {
+        v.widgets.inactive.weak_bg_fill
+    } else {
+        v.widgets.inactive.weak_bg_fill.gamma_multiply(0.5)
+    };
+    p.rect_filled(rect, 6.0, fill);
+    if active {
+        let line = egui::Rect::from_min_max(egui::pos2(rect.left() + 8.0, rect.bottom() - 2.0), egui::pos2(rect.right() - 8.0, rect.bottom()));
+        p.rect_filled(line, 1.0, v.hyperlink_color);
+    }
+    if tab.has_focus() {
+        p.rect_stroke(rect, 6.0, v.selection.stroke, egui::StrokeKind::Inside);
+    }
+    p.circle_filled(egui::pos2(rect.left() + 13.0, rect.center().y), 4.0, status);
+    let color = if active { v.strong_text_color() } else { v.text_color() };
+    p.galley(egui::pos2(rect.left() + TEXT_LEFT, rect.center().y - text.size().y / 2.0), text, color);
+
+    let over = close.hovered() || close.has_focus();
+    if over {
+        p.rect_filled(close_rect, 4.0, RED);
+    }
+    let cross = if over { Color32::WHITE } else if hovered || active { color } else { v.weak_text_color() };
+    let stroke = egui::Stroke::new(1.5, cross);
+    let (c, d) = (close_rect.center(), 4.0);
+    p.line_segment([c + egui::vec2(-d, -d), c + egui::vec2(d, d)], stroke);
+    p.line_segment([c + egui::vec2(d, -d), c + egui::vec2(-d, d)], stroke);
+    (tab, close)
+}
+
 fn finish_edit(e: &mut Editor) -> Result<Connection, String> {
     let mut c = e.conn.clone();
     c.port = e.port.trim().parse().map_err(|_| "連接埠必須介於 1 到 65535")?;
@@ -962,7 +1017,7 @@ impl eframe::App for App {
             // 滑鼠移到最上緣時顯示工具列
             let id = egui::Id::unique("fullscreen-bar");
             let shown = ctx.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
-            let limit = if shown { 40.0 } else { 2.0 };
+            let limit = if shown { TAB_HEIGHT + 18.0 } else { 2.0 };
             let show = ctx.input(|i| i.pointer.latest_pos().is_some_and(|p| p.y <= limit) && !i.pointer.any_down() || shown && i.pointer.latest_pos().is_some_and(|p| p.y <= limit));
             ctx.data_mut(|d| d.insert_temp(id, show));
             if show {
