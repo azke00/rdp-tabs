@@ -10,16 +10,38 @@ use serde::{Deserialize, Serialize};
 use crate::{crypto, share};
 
 pub const DEFAULT_PORT: u16 = 3389;
+const DEFAULT_SIZE: (u16, u16) = (1600, 900);
+
+// 與預設相同的欄位不寫入 JSON，讀取時補回預設值。
+// 因此更改預設值會連帶影響已省略該欄位的既有檔案。
+fn is_true(b: &bool) -> bool {
+    *b
+}
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+fn is_default_port(n: &u16) -> bool {
+    *n == DEFAULT_PORT
+}
+fn is_default_width(n: &u16) -> bool {
+    *n == DEFAULT_SIZE.0
+}
+fn is_default_height(n: &u16) -> bool {
+    *n == DEFAULT_SIZE.1
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Connection {
     pub id: u64,
     pub name: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub group: String,
     pub host: String,
+    #[serde(skip_serializing_if = "is_default_port")]
     pub port: u16,
     /// 可寫成 `網域\使用者` 或 `user@domain`
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub username: String,
     /// 以 DPAPI 加密的密碼（十六進位）
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -28,14 +50,22 @@ pub struct Connection {
     #[serde(skip_serializing_if = "String::is_empty")]
     pub gateway: String,
     /// 遠端解析度跟隨分頁大小；否則使用 width x height
+    #[serde(skip_serializing_if = "is_true")]
     pub fit_window: bool,
+    #[serde(skip_serializing_if = "is_default_width")]
     pub width: u16,
+    #[serde(skip_serializing_if = "is_default_height")]
     pub height: u16,
+    #[serde(skip_serializing_if = "is_true")]
     pub clipboard: bool,
+    #[serde(skip_serializing_if = "is_false")]
     pub sound: bool,
+    #[serde(skip_serializing_if = "is_false")]
     pub admin: bool,
     /// 允許不支援 NLA 的主機（較不安全）
+    #[serde(skip_serializing_if = "is_false")]
     pub allow_no_nla: bool,
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub notes: String,
 }
 
@@ -51,10 +81,10 @@ impl Default for Connection {
             password: None,
             gateway: String::new(),
             fit_window: true,
-            width: 1600,
-            height: 900,
+            width: DEFAULT_SIZE.0,
+            height: DEFAULT_SIZE.1,
             clipboard: true,
-            sound: true,
+            sound: false,
             admin: false,
             allow_no_nla: false,
             notes: String::new(),
@@ -304,6 +334,34 @@ mod tests {
         assert!(conn("a", "").normalize().is_err());
         assert!(conn("a", "x y").normalize().is_err());
         assert!(conn("a\r\nb", "x").normalize().is_err());
+    }
+
+    #[test]
+    fn json_omits_defaults() {
+        let c = Connection { id: 1, ..conn("n", "h") };
+        assert_eq!(serde_json::to_string(&c).unwrap(), r#"{"id":1,"name":"n","host":"h"}"#);
+        assert_eq!(serde_json::from_str::<Connection>(r#"{"id":1,"name":"n","host":"h"}"#).unwrap(), c);
+        // 每個欄位都與預設不同時，存檔再讀回必須完全相同
+        let c = Connection {
+            id: 2,
+            name: "n".into(),
+            group: "g".into(),
+            host: "h".into(),
+            port: 3390,
+            username: "u".into(),
+            password: Some("AB".into()),
+            gateway: "gw".into(),
+            fit_window: false,
+            width: 800,
+            height: 600,
+            clipboard: false,
+            sound: true,
+            admin: true,
+            allow_no_nla: true,
+            notes: "x".into(),
+        };
+        let text = serde_json::to_string(&c).unwrap();
+        assert_eq!(serde_json::from_str::<Connection>(&text).unwrap(), c);
     }
 
     #[test]
