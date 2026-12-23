@@ -1,0 +1,72 @@
+# RDP Tabs
+
+以 Rust 撰寫的分頁式 RDP 連線管理工具。遠端桌面直接顯示在視窗的分頁內，
+連線引擎是 [IronRDP](https://github.com/Devolutions/IronRDP)，不呼叫 `mstsc.exe`。
+
+（同層的 `rdp-manager` 是另一套以 `mstsc.exe` 連線的工具，兩者資料互相獨立。）
+
+## 編譯與執行
+
+```powershell
+cargo run --release
+```
+
+執行檔位於 `target\release\rdp-tabs.exe`。
+
+編譯音訊元件需要 CMake；`.cargo/config.toml` 已指向 Visual Studio 2026 Build Tools 附帶的版本，
+換電腦編譯時請修改該路徑，或設定環境變數 `CMAKE`。
+
+## 功能
+
+- 連線清單：群組、搜尋、備註、複本；匯入 `.rdp` 與 JSON（含 `rdp-manager` 匯出的檔案）
+- 分頁連線，遠端解析度跟隨視窗大小，或使用固定解析度（放不下時縮小顯示）
+- 剪貼簿（文字、圖片、檔案）、聲音、`/admin`
+- 主機支援時自動重新連線
+- 全螢幕：滑鼠移到最上緣會出現工具列
+
+| 快速鍵（遠端畫面有焦點時） | 作用 |
+| --- | --- |
+| `Ctrl+Alt+End` | 對遠端送出 `Ctrl+Alt+Del` |
+| `Ctrl+Alt+Enter` 或 `Ctrl+Alt+Break` | 切換全螢幕 |
+| `Ctrl+Alt+PageDown`／`PageUp` | 下一個／上一個分頁 |
+
+其他按鍵（包括 `Alt+F4`）都會送到遠端。`Win`、`Alt+Tab` 仍由本機 Windows 處理，
+需要遠端的 Windows 鍵時請用工具列的「Win」。
+
+## 安全
+
+- 資料存於 `%APPDATA%\RdpTabs`，可用環境變數 `RDP_TABS_DATA` 改變。
+- 密碼以 Windows DPAPI 加密，只有同一台電腦的同一個 Windows 使用者能解開；
+  以同一帳號執行的其他程式仍有能力解密。匯出檔不含密碼。
+- 伺服器憑證會先以系統信任鏈驗證。無法驗證時（多為自簽憑證）顯示 SHA-256 指紋由您確認；
+  選擇記住後，憑證若改變會再次警告。等待確認時不會佔用連線，接受後才重新連線。
+- TLS 交握使用 Windows 內建的 Schannel（與 mstsc 相同，最低 TLS 1.2），因此可連上只支援較舊加密套件的主機。
+  這是透過 `vendor/ironrdp-tls` 的本地修改版達成，升級 IronRDP 時需一併檢視。
+- 預設強制使用 NLA。只有個別連線勾選後才允許不支援 NLA 的主機。
+
+## 目前不支援
+
+RD 閘道、多螢幕、磁碟機與印表機重導向、智慧卡、Microsoft Entra 登入。
+設定了 RD 閘道的連線可以匯入，但會拒絕連線，不會默默改成直連。
+
+## 測試
+
+```powershell
+cargo test
+```
+
+`tests/clipboard.rs` 在獨立的 window station 測試雙向複製文字，不會動到您的剪貼簿。
+`tests/loopback.rs` 會在本機啟動 IronRDP 測試伺服器，實際走過 TLS、NLA、畫面、輸入與改變解析度。
+想手動試用可先執行 `cargo run --example test_server`，再連到 `127.0.0.1:33890`
+（測試帳號密碼在 `tests/support/mod.rs`）。
+
+## 程式結構
+
+| 檔案 | 用途 |
+| --- | --- |
+| `src/session.rs` | 單一 RDP 連線：設定、憑證驗證、畫面累積、輸入佇列 |
+| `src/view.rs` | 繪製遠端畫面、滑鼠座標換算、改變解析度、快速鍵 |
+| `src/keyboard.rs` | 從 Windows 訊息取得掃描碼 |
+| `src/app.rs` | 主視窗、清單、分頁、對話框 |
+| `src/trust.rs`、`src/crypto.rs` | 憑證指紋、DPAPI |
+| `src/model.rs`、`src/rdpfile.rs` | 資料儲存、匯入匯出 |

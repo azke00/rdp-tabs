@@ -1,0 +1,4 @@
+# 音訊用的 Opus 需要 CMake。這裡指向 Visual Studio Build Tools 附帶的版本；
+# 若已自行安裝 CMake 並設定環境變數 CMAKE，會以環境變數為準。
+[env]
+CMAKE = "C:/Program Files (x86)/Microsoft Visual Studio/18/BuildTools/Common7/IDE/CommonExtensions/Microsoft/CMake/CMake/bin/cmake.exe"
