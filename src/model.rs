@@ -1,13 +1,14 @@
 //! 連線資料模型與儲存。
 
 use std::{
+    collections::BTreeSet,
     fs, io,
     path::{Path, PathBuf},
 };
 
 use serde::{Deserialize, Serialize};
 
-use crate::{crypto, share};
+use crate::{backup, crypto, share};
 
 pub const DEFAULT_PORT: u16 = 3389;
 const DEFAULT_SIZE: (u16, u16) = (1600, 900);
@@ -67,6 +68,9 @@ pub struct Connection {
     pub allow_no_nla: bool,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub notes: String,
+    /// 個人設定，不會匯出
+    #[serde(skip_serializing_if = "is_false")]
+    pub favorite: bool,
 }
 
 impl Default for Connection {
@@ -88,6 +92,7 @@ impl Default for Connection {
             admin: false,
             allow_no_nla: false,
             notes: String::new(),
+            favorite: false,
         }
     }
 }
@@ -168,6 +173,19 @@ pub struct Imported {
     pub skipped: usize,
 }
 
+/// 批次修改；None 表示不變更。
+#[derive(Default)]
+pub struct Batch {
+    pub group: Option<String>,
+    pub username: Option<String>,
+    /// 內層為 DPAPI 密文；Some(None) 表示清除
+    pub password: Option<Option<String>>,
+    pub fit_window: Option<bool>,
+    pub clipboard: Option<bool>,
+    pub sound: Option<bool>,
+    pub admin: Option<bool>,
+}
+
 pub struct Store {
     path: PathBuf,
     pub connections: Vec<Connection>,
@@ -189,7 +207,60 @@ impl Store {
     }
 
     pub fn save(&self) -> Result<(), String> {
-        write_json(&self.path, &FileData { version: 1, connections: self.connections.clone() })
+        let text = to_text(&FileData { version: 1, connections: self.connections.clone() })?;
+        if fs::read(&self.path).is_ok_and(|old| old == text.as_bytes()) {
+            return Ok(());
+        }
+        // 備份失敗仍要存檔，否則會遺失使用者剛做的修改
+        let backup = backup::create(&self.path);
+        write_file(&self.path, text.as_bytes())?;
+        backup.map_err(|e| format!("設定已儲存，但無法備份舊的設定檔：{e}"))
+    }
+
+    /// 由新到舊的 (路徑, 時間, 連線數)；無法讀取的備份不列出。
+    pub fn backups(&self) -> Vec<(PathBuf, String, usize)> {
+        backup::list(&self.path)
+            .into_iter()
+            .filter_map(|(p, time)| Self::load(p.clone()).ok().map(|s| (p, time, s.connections.len())))
+            .collect()
+    }
+
+    /// 還原備份。目前的設定會先備份，因此可以再還原回來。
+    pub fn restore(&mut self, backup: &Path) -> Result<(), String> {
+        if !backup.exists() {
+            return Err("找不到備份檔".into());
+        }
+        self.connections = Self::load(backup.to_owned())?.connections;
+        self.save()
+    }
+
+    /// 全部檢查通過後才套用，不會只改到一部分。
+    pub fn batch(&mut self, ids: &BTreeSet<u64>, edit: &Batch) -> Result<usize, String> {
+        let mut changed = Vec::new();
+        for c in self.connections.iter().filter(|c| ids.contains(&c.id)) {
+            let mut c = c.clone();
+            let set = |slot: &mut bool, value: Option<bool>| *slot = value.unwrap_or(*slot);
+            set(&mut c.fit_window, edit.fit_window);
+            set(&mut c.clipboard, edit.clipboard);
+            set(&mut c.sound, edit.sound);
+            set(&mut c.admin, edit.admin);
+            if let Some(g) = &edit.group {
+                c.group.clone_from(g);
+            }
+            if let Some(u) = &edit.username {
+                c.username.clone_from(u);
+            }
+            if let Some(p) = &edit.password {
+                c.password.clone_from(p);
+            }
+            c.normalize().map_err(|e| format!("「{}」：{e}", c.name))?;
+            changed.push(c);
+        }
+        let count = changed.len();
+        for c in changed {
+            self.upsert(c);
+        }
+        Ok(count)
     }
 
     pub fn get(&self, id: u64) -> Option<&Connection> {
@@ -220,7 +291,7 @@ impl Store {
 
     /// 匯出不含密碼（DPAPI 密文換了電腦或使用者也無法使用）。
     pub fn export(&self, path: &Path, group: Option<&str>) -> Result<(), String> {
-        let connections = self.in_group(group).map(|c| Connection { password: None, ..c.clone() }).collect();
+        let connections = self.in_group(group).map(|c| Connection { password: None, favorite: false, ..c.clone() }).collect();
         write_json(path, &FileData { version: 1, connections })
     }
 
@@ -234,7 +305,7 @@ impl Store {
                 let password = c.password.as_deref().and_then(|p| {
                     crypto::unprotect(p).map_err(|_| failed.push(c.name.clone())).ok()
                 });
-                Connection { password, ..c.clone() }
+                Connection { password, favorite: false, ..c.clone() }
             })
             .collect();
         let plain = serde_json::to_vec(&FileData { version: 1, connections }).map_err(|e| e.to_string())?;
@@ -254,6 +325,7 @@ impl Store {
         let mut result = Imported::default();
         for mut c in data.connections {
             c.id = 0;
+            c.favorite = false;
             if c.normalize().is_err() {
                 result.skipped += 1;
             } else if let Some(old) = self.connections.iter_mut().find(|x| x.same_target(&c)) {
@@ -284,6 +356,7 @@ impl Store {
         for mut c in list {
             c.id = 0;
             c.password = None;
+            c.favorite = false;
             if c.normalize().is_err() || self.connections.iter().any(|x| x.same_target(&c)) {
                 skipped += 1;
             } else {
@@ -297,8 +370,11 @@ impl Store {
 
 /// 先寫入暫存檔再取代，避免中途失敗毀損資料。
 pub fn write_json(path: &Path, value: &impl Serialize) -> Result<(), String> {
-    let text = serde_json::to_string_pretty(value).map_err(|e| e.to_string())?;
-    write_file(path, text.as_bytes())
+    write_file(path, to_text(value)?.as_bytes())
+}
+
+fn to_text(value: &impl Serialize) -> Result<String, String> {
+    serde_json::to_string_pretty(value).map_err(|e| e.to_string())
 }
 
 fn write_file(path: &Path, data: &[u8]) -> Result<(), String> {
@@ -359,6 +435,7 @@ mod tests {
             admin: true,
             allow_no_nla: true,
             notes: "x".into(),
+            favorite: true,
         };
         let text = serde_json::to_string(&c).unwrap();
         assert_eq!(serde_json::from_str::<Connection>(&text).unwrap(), c);
@@ -438,6 +515,46 @@ mod tests {
         b.connections[0].password = None;
         assert_eq!(b.import_encrypted(&file, pass, false).unwrap().updated, 1);
         assert_eq!(b.connections.len(), 3);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn batch_edit_backup_and_restore() {
+        let dir = std::env::temp_dir().join(format!("rdptabs-batch-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let mut s = Store::load(dir.join("connections.json")).unwrap();
+        for i in 1..=3 {
+            s.upsert(Connection { username: "old".into(), password: Some("AA".into()), sound: true, ..conn(&format!("c{i}"), "h") });
+        }
+        s.save().unwrap();
+        assert!(s.backups().is_empty());
+        s.save().unwrap(); // 內容沒變就不產生備份
+        assert!(s.backups().is_empty());
+        let original = s.connections.clone();
+
+        let edit = Batch { username: Some(" new ".into()), password: Some(Some("BB".into())), sound: Some(false), ..Default::default() };
+        assert_eq!(s.batch(&BTreeSet::from([1, 3, 99]), &edit).unwrap(), 2);
+        assert_eq!(s.connections[1], original[1]);
+        for i in [0, 2] {
+            let expected = Connection { username: "new".into(), password: Some("BB".into()), sound: false, ..original[i].clone() };
+            assert_eq!(s.connections[i], expected);
+        }
+        let before = s.connections.clone();
+        assert!(s.batch(&BTreeSet::from([1, 2]), &Batch { group: Some("a\nb".into()), ..Default::default() }).is_err());
+        assert_eq!(s.connections, before);
+        assert_eq!(s.batch(&BTreeSet::from([2]), &Batch { password: Some(None), ..Default::default() }).unwrap(), 1);
+        assert_eq!(s.connections[1].password, None);
+
+        s.save().unwrap();
+        let list = s.backups();
+        assert_eq!((list.len(), list[0].2), (1, 3));
+        let changed = s.connections.clone();
+        s.restore(&list[0].0).unwrap();
+        assert_eq!(s.connections, original);
+        assert_eq!(Store::load(dir.join("connections.json")).unwrap().connections, original);
+        // 還原前的狀態也有備份
+        s.restore(&s.backups()[0].0.clone()).unwrap();
+        assert_eq!(s.connections, changed);
         fs::remove_dir_all(&dir).unwrap();
     }
 }

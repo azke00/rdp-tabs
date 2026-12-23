@@ -1,9 +1,9 @@
 //! 主視窗：連線清單、分頁與對話框。
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
-    path::Path,
+    path::{Path, PathBuf},
     sync::Arc,
 };
 
@@ -11,7 +11,7 @@ use eframe::egui::{self, Align, Color32, Key, Layout, Modal, Panel, RichText, Te
 
 use crate::{
     crypto, keyboard,
-    model::{Connection, Imported, Store, parse_address},
+    model::{Batch, Connection, Imported, Store, parse_address, write_json},
     rdpfile,
     session::{Event, Params, Session, valid_size},
     share,
@@ -23,6 +23,7 @@ const RED: Color32 = Color32::from_rgb(220, 80, 70);
 const AMBER: Color32 = Color32::from_rgb(220, 160, 50);
 const GREEN: Color32 = Color32::from_rgb(70, 180, 100);
 const TAB_HEIGHT: f32 = 30.0;
+const MAX_RECENT: usize = 8;
 
 enum Status {
     Connecting,
@@ -86,6 +87,34 @@ struct Unlock {
     error: String,
 }
 
+#[derive(Clone, Copy, Default, PartialEq)]
+enum PasswordEdit {
+    #[default]
+    Keep,
+    Set,
+    Clear,
+}
+
+#[derive(Default)]
+struct BatchDialog {
+    set_group: bool,
+    group: String,
+    set_username: bool,
+    username: String,
+    password_edit: PasswordEdit,
+    password: String,
+    fit_window: Option<bool>,
+    clipboard: Option<bool>,
+    sound: Option<bool>,
+    admin: Option<bool>,
+    error: String,
+}
+
+struct RestoreDialog {
+    backups: Vec<(PathBuf, String, usize)>,
+    selected: usize,
+}
+
 pub struct App {
     // 欄位依宣告順序釋放：分頁（連線）必須早於 runtime
     tabs: Vec<Tab>,
@@ -100,7 +129,15 @@ pub struct App {
     login: Option<Login>,
     export: Option<Export>,
     unlock: Option<Unlock>,
-    delete: Option<u64>,
+    batch: Option<BatchDialog>,
+    restore: Option<RestoreDialog>,
+    delete: Option<BTreeSet<u64>>,
+    /// 清單是否在多選模式
+    multi: bool,
+    selected: BTreeSet<u64>,
+    /// 最近使用的連線 id，由新到舊
+    recent: Vec<u64>,
+    recent_path: PathBuf,
     message: Option<String>,
     show_list: bool,
     fullscreen: bool,
@@ -112,6 +149,7 @@ pub struct App {
 enum Action {
     Connect(u64),
     Edit(Connection),
+    Favorite(u64),
     Delete(u64),
 }
 
@@ -134,7 +172,14 @@ impl App {
             login: None,
             export: None,
             unlock: None,
+            batch: None,
+            restore: None,
             delete: None,
+            multi: false,
+            selected: BTreeSet::new(),
+            // 只是方便使用的紀錄，損毀時重新開始即可
+            recent: fs::read(dir.join("recent.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default(),
+            recent_path: dir.join("recent.json"),
             message: None,
             show_list: true,
             fullscreen: false,
@@ -165,11 +210,44 @@ impl App {
         }
     }
 
+    /// 已刪除的連線，分頁不可再依 id 查詢設定：id 之後可能給了別的連線。
+    fn detach_tabs(&mut self) {
+        for tab in &mut self.tabs {
+            let same = self.store.get(tab.conn.id).is_some_and(|c| c.host == tab.conn.host && c.port == tab.conn.port);
+            if !same {
+                tab.conn.id = 0;
+            }
+        }
+    }
+
+    fn remove(&mut self, ids: &BTreeSet<u64>) {
+        for id in ids {
+            self.store.remove(*id);
+        }
+        for tab in &mut self.tabs {
+            if ids.contains(&tab.conn.id) {
+                tab.conn.id = 0;
+            }
+        }
+        self.selected.retain(|id| !ids.contains(id));
+        self.recent.retain(|id| !ids.contains(id));
+        self.save();
+        self.save_recent();
+    }
+
+    fn save_recent(&mut self) {
+        if let Err(e) = write_json(&self.recent_path, &self.recent) {
+            self.message = Some(e);
+        }
+    }
+
     fn dialog_open(&self) -> bool {
         self.editor.is_some()
             || self.login.is_some()
             || self.export.is_some()
             || self.unlock.is_some()
+            || self.batch.is_some()
+            || self.restore.is_some()
             || self.delete.is_some()
             || self.message.is_some()
     }
@@ -208,6 +286,12 @@ impl App {
     }
 
     fn start(&mut self, ctx: &egui::Context, conn: Connection, password: String, tab: Option<u64>) {
+        if conn.id != 0 && self.recent.first() != Some(&conn.id) {
+            self.recent.retain(|id| *id != conn.id);
+            self.recent.insert(0, conn.id);
+            self.recent.truncate(MAX_RECENT);
+            self.save_recent();
+        }
         let size = if conn.fit_window { valid_size(self.area.0, self.area.1) } else { valid_size(conn.width.into(), conn.height.into()) };
         let params = Params {
             host: conn.host.clone(),
@@ -339,7 +423,21 @@ impl App {
                         error: String::new(),
                     });
                 }
+                ui.separator();
+                if ui.button("還原備份…").clicked() {
+                    ui.close();
+                    let backups = self.store.backups();
+                    if backups.is_empty() {
+                        self.message = Some("目前沒有備份。每次修改連線設定時會自動備份修改前的內容。".into());
+                    } else {
+                        self.restore = Some(RestoreDialog { backups, selected: 0 });
+                    }
+                }
             });
+            if ui.selectable_label(self.multi, "多選").on_hover_text("選取多筆連線，一次編輯或刪除").clicked() {
+                self.multi = !self.multi;
+                self.selected.clear();
+            }
         });
         let r = ui.add(TextEdit::singleline(&mut self.quick).hint_text("快速連線：主機[:連接埠]").desired_width(f32::INFINITY));
         if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) && !self.quick.trim().is_empty() {
@@ -353,42 +451,70 @@ impl App {
         for c in self.store.connections.iter().filter(|c| c.matches(&needle)) {
             groups.entry(&c.group).or_default().push(c);
         }
+        for items in groups.values_mut() {
+            items.sort_by_key(|c| c.name.to_lowercase());
+        }
+        if self.multi {
+            let visible: BTreeSet<u64> = groups.values().flatten().map(|c| c.id).collect();
+            ui.horizontal(|ui| {
+                let mut all = !visible.is_empty() && visible.is_subset(&self.selected);
+                if ui.checkbox(&mut all, if needle.is_empty() { "全選" } else { "全選搜尋結果" }).clicked() {
+                    set_selected(&mut self.selected, visible.iter().copied(), all);
+                }
+                ui.label(format!("已選 {} 筆", self.selected.len()));
+            });
+            ui.horizontal(|ui| {
+                let any = !self.selected.is_empty();
+                if ui.add_enabled(any, egui::Button::new("編輯…")).clicked() {
+                    self.batch = Some(BatchDialog::default());
+                }
+                if ui.add_enabled(any, egui::Button::new("刪除…")).clicked() {
+                    self.delete = Some(self.selected.clone());
+                }
+            });
+            ui.separator();
+        }
         let mut action = None;
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             if groups.is_empty() {
                 ui.weak(if needle.is_empty() { "尚無連線，請按「新增」。" } else { "沒有符合的連線。" });
             }
-            for (group, mut items) in groups {
-                items.sort_by_key(|c| c.name.to_lowercase());
-                let title = if group.is_empty() { "未分組" } else { group };
-                egui::CollapsingHeader::new(title).id_salt(("group", group)).default_open(true).show(ui, |ui| {
-                    for c in items {
-                        let user = if c.username.is_empty() { "（連線時輸入帳號）" } else { &c.username };
-                        let r = ui
-                            .selectable_label(false, &c.name)
-                            .on_hover_text(format!("{}:{}\n{user}\n{}", c.host, c.port, c.notes));
-                        if r.double_clicked() {
-                            action = Some(Action::Connect(c.id));
-                        }
-                        r.context_menu(|ui| {
-                            if ui.button("連線").clicked() {
-                                action = Some(Action::Connect(c.id));
-                                ui.close();
-                            }
-                            if ui.button("編輯…").clicked() {
-                                action = Some(Action::Edit(c.clone()));
-                                ui.close();
-                            }
-                            if ui.button("建立複本…").clicked() {
-                                let name = format!("{} - 複本", c.name);
-                                action = Some(Action::Edit(Connection { id: 0, name, ..c.clone() }));
-                                ui.close();
-                            }
-                            if ui.button("刪除…").clicked() {
-                                action = Some(Action::Delete(c.id));
-                                ui.close();
+            // 搜尋與多選時只顯示群組，避免同一筆連線重複出現
+            if needle.is_empty() && !self.multi {
+                let mut favorites: Vec<_> = self.store.connections.iter().filter(|c| c.favorite).collect();
+                favorites.sort_by_key(|c| c.name.to_lowercase());
+                let recent: Vec<_> = self.recent.iter().filter_map(|id| self.store.get(*id)).collect();
+                for (title, items) in [("★ 我的最愛", favorites), ("最近使用", recent)] {
+                    if !items.is_empty() {
+                        egui::CollapsingHeader::new(title).id_salt(("section", title)).default_open(true).show(ui, |ui| {
+                            for c in items {
+                                connection_row(ui, c, &mut action);
                             }
                         });
+                    }
+                }
+                if self.store.connections.iter().any(|c| c.favorite) || !self.recent.is_empty() {
+                    ui.separator();
+                }
+            }
+            for (group, items) in groups {
+                let title = if group.is_empty() { "未分組" } else { group };
+                egui::CollapsingHeader::new(title).id_salt(("group", group)).default_open(true).show(ui, |ui| {
+                    if self.multi {
+                        let mut all = items.iter().all(|c| self.selected.contains(&c.id));
+                        if ui.checkbox(&mut all, RichText::new("整個群組").weak()).clicked() {
+                            set_selected(&mut self.selected, items.iter().map(|c| c.id), all);
+                        }
+                        for c in items {
+                            let mut on = self.selected.contains(&c.id);
+                            if ui.checkbox(&mut on, &c.name).on_hover_text(summary(c)).clicked() {
+                                set_selected(&mut self.selected, [c.id], on);
+                            }
+                        }
+                    } else {
+                        for c in items {
+                            connection_row(ui, c, &mut action);
+                        }
                     }
                 });
             }
@@ -400,7 +526,14 @@ impl App {
                 }
             }
             Some(Action::Edit(c)) => self.edit(c),
-            Some(Action::Delete(id)) => self.delete = Some(id),
+            Some(Action::Delete(id)) => self.delete = Some(BTreeSet::from([id])),
+            Some(Action::Favorite(id)) => {
+                if let Some(mut c) = self.store.get(id).cloned() {
+                    c.favorite = !c.favorite;
+                    self.store.upsert(c);
+                    self.save();
+                }
+            }
             None => {}
         }
     }
@@ -614,26 +747,158 @@ impl App {
             }
             return;
         }
-        if let Some(id) = self.delete {
-            let name = self.store.get(id).map(|c| c.name.clone()).unwrap_or_default();
+        if let Some(ids) = &self.delete {
             let r = Modal::new(egui::Id::unique("delete")).show(ctx, |ui| {
-                ui.label(format!("確定要刪除「{name}」？"));
+                ui.set_max_width(400.0);
+                ui.label(format!("確定要刪除這 {} 筆連線？", ids.len()));
+                name_list(ui, &self.store, ids);
+                ui.weak("刪除前的設定會自動備份，可從「匯入／匯出」→「還原備份」復原。");
                 ui.add_space(8.0);
                 ui.horizontal(|ui| (ui.button("刪除").clicked(), ui.button("取消").clicked())).inner
             });
             if r.inner.0 {
-                self.store.remove(id);
-                self.save();
-            }
-            if r.inner.0 || r.inner.1 || r.should_close() {
+                let ids = self.delete.take().unwrap_or_default();
+                self.remove(&ids);
+            } else if r.inner.1 || r.should_close() {
                 self.delete = None;
             }
             return;
         }
+        self.batch_dialog(ctx);
+        self.restore_dialog(ctx);
         self.editor_dialog(ctx);
         self.login_dialog(ctx);
         self.export_dialog(ctx);
         self.unlock_dialog(ctx);
+    }
+
+    fn batch_dialog(&mut self, ctx: &egui::Context) {
+        let Some(b) = &mut self.batch else { return };
+        let r = Modal::new(egui::Id::unique("batch")).show(ctx, |ui| {
+            ui.set_width(440.0);
+            ui.heading(format!("批次編輯 {} 筆連線", self.selected.len()));
+            name_list(ui, &self.store, &self.selected);
+            ui.add_space(6.0);
+            egui::Grid::new("batch").num_columns(2).spacing([10.0, 8.0]).show(ui, |ui| {
+                ui.checkbox(&mut b.set_group, "群組");
+                ui.add_enabled_ui(b.set_group, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.add(TextEdit::singleline(&mut b.group).hint_text("留空為未分組").desired_width(230.0));
+                        ui.menu_button("選擇", |ui| {
+                            let groups: BTreeSet<&str> = self.store.connections.iter().map(|c| c.group.as_str()).filter(|g| !g.is_empty()).collect();
+                            egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
+                                for g in groups {
+                                    if ui.button(g).clicked() {
+                                        b.group = g.to_owned();
+                                        ui.close();
+                                    }
+                                }
+                            });
+                        });
+                    });
+                });
+                ui.end_row();
+                ui.checkbox(&mut b.set_username, "帳號");
+                ui.add_enabled(b.set_username, TextEdit::singleline(&mut b.username).hint_text("留空則連線時詢問").desired_width(300.0));
+                ui.end_row();
+                ui.label("密碼");
+                ui.vertical(|ui| {
+                    ui.horizontal(|ui| {
+                        ui.selectable_value(&mut b.password_edit, PasswordEdit::Keep, "不變更");
+                        ui.selectable_value(&mut b.password_edit, PasswordEdit::Set, "改為");
+                        ui.selectable_value(&mut b.password_edit, PasswordEdit::Clear, "清除");
+                    });
+                    if b.password_edit == PasswordEdit::Set {
+                        ui.add(TextEdit::singleline(&mut b.password).password(true).hint_text("新密碼").desired_width(300.0));
+                    }
+                });
+                ui.end_row();
+                for (label, value) in [
+                    ("解析度跟隨視窗", &mut b.fit_window),
+                    ("共用剪貼簿", &mut b.clipboard),
+                    ("在本機播放聲音", &mut b.sound),
+                    ("/admin", &mut b.admin),
+                ] {
+                    ui.label(label);
+                    ui.horizontal(|ui| {
+                        ui.selectable_value(value, None, "不變更");
+                        ui.selectable_value(value, Some(true), "開啟");
+                        ui.selectable_value(value, Some(false), "關閉");
+                    });
+                    ui.end_row();
+                }
+            });
+            ui.weak("只修改這裡的設定，不會變更主機上的帳號或密碼。");
+            if !b.error.is_empty() {
+                ui.colored_label(RED, &b.error);
+            }
+            ui.add_space(6.0);
+            let changes = b.set_group
+                || b.set_username
+                || b.password_edit != PasswordEdit::Keep
+                || [b.fit_window, b.clipboard, b.sound, b.admin].iter().any(Option::is_some);
+            ui.horizontal(|ui| (ui.add_enabled(changes, egui::Button::new("套用")).clicked(), ui.button("取消").clicked())).inner
+        });
+        if r.inner.0 {
+            let password = match b.password_edit {
+                PasswordEdit::Keep => Ok(None),
+                PasswordEdit::Clear => Ok(Some(None)),
+                PasswordEdit::Set if b.password.is_empty() => Err("請輸入新密碼".to_owned()),
+                PasswordEdit::Set => crypto::protect(&b.password).map(|p| Some(Some(p))),
+            };
+            let result = password.and_then(|password| {
+                let edit = Batch {
+                    group: b.set_group.then(|| b.group.clone()),
+                    username: b.set_username.then(|| b.username.clone()),
+                    password,
+                    fit_window: b.fit_window,
+                    clipboard: b.clipboard,
+                    sound: b.sound,
+                    admin: b.admin,
+                };
+                self.store.batch(&self.selected, &edit)
+            });
+            match result {
+                Ok(n) => {
+                    self.batch = None;
+                    self.message = Some(format!("已修改 {n} 筆連線。"));
+                    self.save();
+                }
+                Err(e) => b.error = e,
+            }
+        } else if r.inner.1 || (!r.backdrop_response.clicked() && r.should_close()) {
+            self.batch = None;
+        }
+    }
+
+    fn restore_dialog(&mut self, ctx: &egui::Context) {
+        let Some(d) = &mut self.restore else { return };
+        let r = Modal::new(egui::Id::unique("restore")).show(ctx, |ui| {
+            ui.set_width(360.0);
+            ui.heading("還原備份");
+            ui.weak(format!("選擇要回復到哪個時間的內容。目前有 {} 筆連線。", self.store.connections.len()));
+            ui.add_space(6.0);
+            egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+                for (i, (_, time, count)) in d.backups.iter().enumerate() {
+                    ui.radio_value(&mut d.selected, i, format!("{time}　{count} 筆"));
+                }
+            });
+            ui.add_space(6.0);
+            ui.weak("整份連線清單都會換成備份的內容。目前的內容會先備份，還原後仍可換回來。");
+            ui.add_space(6.0);
+            ui.horizontal(|ui| (ui.button("還原").clicked(), ui.button("取消").clicked())).inner
+        });
+        if r.inner.0 {
+            let Some((path, time, _)) = self.restore.take().and_then(|d| d.backups.into_iter().nth(d.selected)) else { return };
+            self.message = Some(match self.store.restore(&path) {
+                Ok(()) => format!("已還原到 {time} 的內容，共 {} 筆連線。", self.store.connections.len()),
+                Err(e) => e,
+            });
+            self.detach_tabs();
+            self.selected.clear();
+        } else if r.inner.1 || (!r.backdrop_response.clicked() && r.should_close()) {
+            self.restore = None;
+        }
     }
 
     fn export_dialog(&mut self, ctx: &egui::Context) {
@@ -941,6 +1206,51 @@ fn tab_button(ui: &mut egui::Ui, name: &str, status: Color32, active: bool) -> (
     p.line_segment([c + egui::vec2(-d, -d), c + egui::vec2(d, d)], stroke);
     p.line_segment([c + egui::vec2(d, -d), c + egui::vec2(-d, d)], stroke);
     (tab, close)
+}
+
+fn set_selected(selected: &mut BTreeSet<u64>, ids: impl IntoIterator<Item = u64>, on: bool) {
+    for id in ids {
+        if on {
+            selected.insert(id);
+        } else {
+            selected.remove(&id);
+        }
+    }
+}
+
+fn summary(c: &Connection) -> String {
+    let user = if c.username.is_empty() { "（連線時輸入帳號）" } else { &c.username };
+    format!("{}:{}\n{user}\n{}", c.host, c.port, c.notes)
+}
+
+/// 列出將受影響的連線，包括目前被搜尋條件隱藏的。
+fn name_list(ui: &mut egui::Ui, store: &Store, ids: &BTreeSet<u64>) {
+    egui::ScrollArea::vertical().id_salt("names").max_height(90.0).show(ui, |ui| {
+        let names: Vec<_> = ids.iter().filter_map(|id| store.get(*id)).map(|c| c.name.as_str()).collect();
+        ui.weak(names.join("、"));
+    });
+}
+
+fn connection_row(ui: &mut egui::Ui, c: &Connection, action: &mut Option<Action>) {
+    let r = ui.selectable_label(false, &c.name).on_hover_text(summary(c));
+    if r.double_clicked() {
+        *action = Some(Action::Connect(c.id));
+    }
+    r.context_menu(|ui| {
+        let favorite = if c.favorite { "從我的最愛移除" } else { "加入我的最愛" };
+        for (text, make) in [
+            ("連線", (|c| Action::Connect(c.id)) as fn(&Connection) -> Action),
+            (favorite, |c| Action::Favorite(c.id)),
+            ("編輯…", |c| Action::Edit(c.clone())),
+            ("建立複本…", |c| Action::Edit(Connection { id: 0, name: format!("{} - 複本", c.name), favorite: false, ..c.clone() })),
+            ("刪除…", |c| Action::Delete(c.id)),
+        ] {
+            if ui.button(text).clicked() {
+                *action = Some(make(c));
+                ui.close();
+            }
+        }
+    });
 }
 
 fn finish_edit(e: &mut Editor) -> Result<Connection, String> {

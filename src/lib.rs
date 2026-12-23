@@ -1,4 +1,5 @@
 pub mod app;
+pub mod backup;
 pub mod crypto;
 pub mod keyboard;
 pub mod model;
