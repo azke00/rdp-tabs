@@ -11,9 +11,10 @@ use eframe::egui::{self, Align, Color32, Key, Layout, Modal, Panel, RichText, Te
 
 use crate::{
     crypto, keyboard,
-    model::{Connection, Store, parse_address},
+    model::{Connection, Imported, Store, parse_address},
     rdpfile,
     session::{Event, Params, Session, valid_size},
+    share,
     trust::TrustStore,
     view::{Shortcut, View, scale_percent},
 };
@@ -66,6 +67,24 @@ struct Login {
     focus: bool,
 }
 
+struct Export {
+    /// None 為全部連線
+    group: Option<String>,
+    with_passwords: bool,
+    passphrase: String,
+    again: String,
+    error: String,
+}
+
+/// 等待輸入分享密碼的加密檔
+struct Unlock {
+    files: Vec<(String, Vec<u8>)>,
+    passphrase: String,
+    replace: bool,
+    focus: bool,
+    error: String,
+}
+
 pub struct App {
     // 欄位依宣告順序釋放：分頁（連線）必須早於 runtime
     tabs: Vec<Tab>,
@@ -78,6 +97,8 @@ pub struct App {
     quick: String,
     editor: Option<Editor>,
     login: Option<Login>,
+    export: Option<Export>,
+    unlock: Option<Unlock>,
     delete: Option<u64>,
     message: Option<String>,
     show_list: bool,
@@ -110,6 +131,8 @@ impl App {
             quick: String::new(),
             editor: None,
             login: None,
+            export: None,
+            unlock: None,
             delete: None,
             message: None,
             show_list: true,
@@ -142,7 +165,12 @@ impl App {
     }
 
     fn dialog_open(&self) -> bool {
-        self.editor.is_some() || self.login.is_some() || self.delete.is_some() || self.message.is_some()
+        self.editor.is_some()
+            || self.login.is_some()
+            || self.export.is_some()
+            || self.unlock.is_some()
+            || self.delete.is_some()
+            || self.message.is_some()
     }
 
     // ── 連線 ────────────────────────────────────────────────
@@ -296,17 +324,19 @@ impl App {
                 self.edit(Connection::default());
             }
             ui.menu_button("匯入／匯出", |ui| {
-                if ui.button("匯入 .rdp 或 JSON…").clicked() {
+                if ui.button("匯入…").clicked() {
                     ui.close();
                     self.import();
                 }
-                if ui.button("匯出 JSON（不含密碼）…").clicked() {
+                if ui.button("匯出…").clicked() {
                     ui.close();
-                    if let Some(p) = rfd::FileDialog::new().set_file_name("rdp-tabs.json").save_file()
-                        && let Err(e) = self.store.export(&p)
-                    {
-                        self.message = Some(e);
-                    }
+                    self.export = Some(Export {
+                        group: None,
+                        with_passwords: false,
+                        passphrase: String::new(),
+                        again: String::new(),
+                        error: String::new(),
+                    });
                 }
             });
         });
@@ -375,9 +405,16 @@ impl App {
     }
 
     fn import(&mut self) {
-        let Some(paths) = rfd::FileDialog::new().add_filter("RDP 或 JSON", &["rdp", "json"]).pick_files() else { return };
+        let Some(paths) = rfd::FileDialog::new().add_filter("連線檔（.rdp、.json、.rdptabs）", &["rdp", "json", share::EXTENSION]).pick_files() else { return };
         let (mut added, mut skipped, mut errors) = (0, 0, String::new());
+        let mut files = Vec::new();
         for p in paths {
+            if let Ok(data) = fs::read(&p)
+                && share::is_encrypted(&data)
+            {
+                files.push((p.file_name().unwrap_or_default().to_string_lossy().into_owned(), data));
+                continue;
+            }
             let result = if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("json")) {
                 self.store.import_json(&p)
             } else {
@@ -389,7 +426,13 @@ impl App {
                 Err(e) => errors += &format!("\n{}：{e}", p.display()),
             }
         }
-        self.message = Some(format!("已匯入 {added} 筆，略過 {skipped} 筆重複或無效的項目。{errors}"));
+        let only_encrypted = added + skipped == 0 && errors.is_empty() && !files.is_empty();
+        if !files.is_empty() {
+            self.unlock = Some(Unlock { files, passphrase: String::new(), replace: false, focus: true, error: String::new() });
+        }
+        if !only_encrypted {
+            self.message = Some(format!("已匯入 {added} 筆，略過 {skipped} 筆重複或無效的項目。{errors}"));
+        }
         if added > 0 && let Err(e) = self.store.save() {
             self.message = Some(e);
         }
@@ -586,6 +629,147 @@ impl App {
         }
         self.editor_dialog(ctx);
         self.login_dialog(ctx);
+        self.export_dialog(ctx);
+        self.unlock_dialog(ctx);
+    }
+
+    fn export_dialog(&mut self, ctx: &egui::Context) {
+        let Some(x) = &mut self.export else { return };
+        let mut groups: Vec<&str> = self.store.connections.iter().map(|c| c.group.as_str()).collect();
+        groups.sort_unstable();
+        groups.dedup();
+        let label = |g: Option<&str>| match g {
+            None => "全部連線".to_owned(),
+            Some("") => "未分組".to_owned(),
+            Some(g) => g.to_owned(),
+        };
+        let r = Modal::new(egui::Id::unique("export")).show(ctx, |ui| {
+            ui.set_width(400.0);
+            ui.heading("匯出連線");
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label("範圍");
+                egui::ComboBox::from_id_salt("export-group").selected_text(label(x.group.as_deref())).show_ui(ui, |ui| {
+                    ui.selectable_value(&mut x.group, None, label(None));
+                    for g in groups {
+                        ui.selectable_value(&mut x.group, Some(g.to_owned()), label(Some(g)));
+                    }
+                });
+            });
+            let count = self.store.in_group(x.group.as_deref()).count();
+            let saved = self.store.in_group(x.group.as_deref()).filter(|c| c.password.is_some()).count();
+            ui.weak(format!("共 {count} 筆，其中 {saved} 筆有儲存密碼"));
+            ui.add_space(6.0);
+            ui.checkbox(&mut x.with_passwords, "包含密碼（整個檔案以分享密碼加密）");
+            if x.with_passwords {
+                let hint = format!("分享密碼（至少 {} 個字元）", share::MIN_PASSPHRASE);
+                ui.add(TextEdit::singleline(&mut x.passphrase).password(true).hint_text(hint).desired_width(f32::INFINITY));
+                ui.add(TextEdit::singleline(&mut x.again).password(true).hint_text("再輸入一次").desired_width(f32::INFINITY));
+                ui.weak("請將檔案與分享密碼分開傳送。取得兩者的人就能取得主機密碼，之後無法收回，只能到主機上更改密碼。");
+            } else {
+                ui.weak("匯出 JSON，不含密碼，也不加密。");
+            }
+            if !x.error.is_empty() {
+                ui.colored_label(RED, &x.error);
+            }
+            ui.add_space(6.0);
+            ui.horizontal(|ui| (ui.add_enabled(count > 0, egui::Button::new("匯出…")).clicked(), ui.button("取消").clicked())).inner
+        });
+        if r.inner.0 {
+            if x.with_passwords {
+                if x.passphrase.chars().count() < share::MIN_PASSPHRASE {
+                    x.error = format!("分享密碼至少需要 {} 個字元", share::MIN_PASSPHRASE);
+                    return;
+                }
+                if x.passphrase != x.again {
+                    x.error = "兩次輸入的分享密碼不同".into();
+                    return;
+                }
+            }
+            x.error.clear();
+            let ext = if x.with_passwords { share::EXTENSION } else { "json" };
+            let picked = rfd::FileDialog::new().add_filter("連線檔", &[ext]).set_file_name(format!("rdp-tabs.{ext}")).save_file();
+            let Some(path) = picked else { return };
+            let group = x.group.as_deref();
+            let result = if x.with_passwords {
+                self.store.export_encrypted(&path, group, &x.passphrase)
+            } else {
+                self.store.export(&path, group).map(|()| Vec::new())
+            };
+            match result {
+                Ok(failed) => {
+                    let mut text = format!("已匯出到 {}", path.display());
+                    if !failed.is_empty() {
+                        text += &format!("\n\n下列連線儲存的密碼無法解開，匯出檔中沒有它們的密碼：\n{}", failed.join("、"));
+                    }
+                    self.export = None;
+                    self.message = Some(text);
+                }
+                Err(e) => x.error = e,
+            }
+        } else if r.inner.1 || (!r.backdrop_response.clicked() && r.should_close()) {
+            self.export = None;
+        }
+    }
+
+    fn unlock_dialog(&mut self, ctx: &egui::Context) {
+        let Some(u) = &mut self.unlock else { return };
+        let r = Modal::new(egui::Id::unique("unlock")).show(ctx, |ui| {
+            ui.set_width(400.0);
+            ui.heading("匯入加密的連線檔");
+            for (name, _) in &u.files {
+                ui.weak(name);
+            }
+            ui.add_space(6.0);
+            let pass = ui.add(TextEdit::singleline(&mut u.passphrase).password(true).hint_text("分享密碼").desired_width(f32::INFINITY));
+            if std::mem::take(&mut u.focus) {
+                pass.request_focus();
+            }
+            ui.checkbox(&mut u.replace, "已有相同連線時，以檔案中的密碼取代");
+            if !u.error.is_empty() {
+                ui.colored_label(RED, &u.error);
+            }
+            ui.add_space(6.0);
+            let enter = pass.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+            let ready = !u.passphrase.is_empty();
+            ui.horizontal(|ui| {
+                let ok = ui.add_enabled(ready, egui::Button::new("匯入")).clicked();
+                (ok || (enter && ready), ui.button("取消").clicked())
+            })
+            .inner
+        });
+        if r.inner.0 {
+            let (mut total, mut errors) = (Imported::default(), Vec::new());
+            // 解不開的檔案留在對話框，讓使用者改用其他分享密碼
+            u.files.retain(|(name, data)| match self.store.import_encrypted(data, &u.passphrase, u.replace) {
+                Ok(n) => {
+                    total.added += n.added;
+                    total.updated += n.updated;
+                    total.skipped += n.skipped;
+                    false
+                }
+                Err(e) => {
+                    errors.push(format!("{name}：{e}"));
+                    true
+                }
+            });
+            u.error = errors.join("\n");
+            u.focus = true;
+            if u.files.is_empty() {
+                self.unlock = None;
+            }
+            if total != Imported::default() {
+                let Imported { added, updated, skipped } = total;
+                self.message = Some(format!("已匯入 {added} 筆，更新 {updated} 筆的密碼，略過 {skipped} 筆重複或無效的項目。"));
+                if added + updated > 0 {
+                    self.save();
+                }
+            } else if self.unlock.is_none() {
+                self.message = Some("檔案中沒有連線。".into());
+            }
+        } else if r.inner.1 || (!r.backdrop_response.clicked() && r.should_close()) {
+            self.unlock = None;
+        }
     }
 
     fn editor_dialog(&mut self, ctx: &egui::Context) {

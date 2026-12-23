@@ -5,8 +5,11 @@ edition = "2024"
 description = "內嵌分頁式 RDP 連線管理工具"
 
 [dependencies]
+aes-gcm = "0.11"
 anyhow = "1"
+argon2 = { version = "0.6", default-features = false, features = ["alloc"] }
 eframe = { version = "0.38.1", default-features = false, features = ["clipboard", "default_fonts", "wgpu"] }
+getrandom = "0.4"
 ironrdp = { version = "0.19", features = ["input", "cliprdr", "pdu", "connector", "session", "graphics"] }
 # 選用 rustls 後端才有憑證確認回呼；實際交握由 vendor/ironrdp-tls 改用 Schannel
 ironrdp-client = { version = "0.3", features = ["rustls", "clipboard", "sound"] }

@@ -7,6 +7,8 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
+use crate::{crypto, share};
+
 pub const DEFAULT_PORT: u16 = 3389;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -129,6 +131,13 @@ struct FileData {
     connections: Vec<Connection>,
 }
 
+#[derive(Debug, Default, PartialEq)]
+pub struct Imported {
+    pub added: usize,
+    pub updated: usize,
+    pub skipped: usize,
+}
+
 pub struct Store {
     path: PathBuf,
     pub connections: Vec<Connection>,
@@ -174,11 +183,62 @@ impl Store {
         self.connections.retain(|c| c.id != id);
     }
 
+    /// 要匯出的連線；`group` 為 None 時是全部。
+    pub fn in_group<'a>(&'a self, group: Option<&'a str>) -> impl Iterator<Item = &'a Connection> {
+        self.connections.iter().filter(move |c| group.is_none_or(|g| c.group == g))
+    }
+
     /// 匯出不含密碼（DPAPI 密文換了電腦或使用者也無法使用）。
-    pub fn export(&self, path: &Path) -> Result<(), String> {
-        let mut connections = self.connections.clone();
-        connections.iter_mut().for_each(|c| c.password = None);
+    pub fn export(&self, path: &Path, group: Option<&str>) -> Result<(), String> {
+        let connections = self.in_group(group).map(|c| Connection { password: None, ..c.clone() }).collect();
         write_json(path, &FileData { version: 1, connections })
+    }
+
+    /// 連同密碼匯出成以分享密碼加密的檔案。回傳密碼無法解開、因此未附密碼的連線名稱。
+    pub fn export_encrypted(&self, path: &Path, group: Option<&str>, passphrase: &str) -> Result<Vec<String>, String> {
+        let mut failed = Vec::new();
+        let connections = self
+            .in_group(group)
+            .map(|c| {
+                // 只有在加密檔內，password 欄位才是明文
+                let password = c.password.as_deref().and_then(|p| {
+                    crypto::unprotect(p).map_err(|_| failed.push(c.name.clone())).ok()
+                });
+                Connection { password, ..c.clone() }
+            })
+            .collect();
+        let plain = serde_json::to_vec(&FileData { version: 1, connections }).map_err(|e| e.to_string())?;
+        write_file(path, &share::seal(&plain, passphrase)?)?;
+        Ok(failed)
+    }
+
+    /// 匯入加密檔，密碼改以本機使用者的 DPAPI 加密。
+    /// 已有相同連線時只處理密碼：原本沒有就補上；已有則在 `replace` 時才取代。
+    pub fn import_encrypted(&mut self, file: &[u8], passphrase: &str, replace: bool) -> Result<Imported, String> {
+        let plain = share::open(file, passphrase)?;
+        let mut data: FileData = serde_json::from_slice(&plain).map_err(|e| e.to_string())?;
+        // 全部加密成功後才更動清單，避免只匯入一半
+        for c in &mut data.connections {
+            c.password = c.password.as_deref().map(crypto::protect).transpose()?;
+        }
+        let mut result = Imported::default();
+        for mut c in data.connections {
+            c.id = 0;
+            if c.normalize().is_err() {
+                result.skipped += 1;
+            } else if let Some(old) = self.connections.iter_mut().find(|x| x.same_target(&c)) {
+                if c.password.is_some() && (replace || old.password.is_none()) {
+                    old.password = c.password;
+                    result.updated += 1;
+                } else {
+                    result.skipped += 1;
+                }
+            } else {
+                self.upsert(c);
+                result.added += 1;
+            }
+        }
+        Ok(result)
     }
 
     /// 也可讀取 rdp-manager 匯出的 JSON。
@@ -208,8 +268,14 @@ impl Store {
 /// 先寫入暫存檔再取代，避免中途失敗毀損資料。
 pub fn write_json(path: &Path, value: &impl Serialize) -> Result<(), String> {
     let text = serde_json::to_string_pretty(value).map_err(|e| e.to_string())?;
-    let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, text)
+    write_file(path, text.as_bytes())
+}
+
+fn write_file(path: &Path, data: &[u8]) -> Result<(), String> {
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    fs::write(&tmp, data)
         .and_then(|()| fs::rename(&tmp, path))
         .map_err(|e| format!("無法寫入 {}：{e}", path.display()))
 }
@@ -255,7 +321,7 @@ mod tests {
         assert_eq!(loaded.connections, s.connections);
 
         let out = dir.join("export.json");
-        s.export(&out).unwrap();
+        s.export(&out, None).unwrap();
         assert!(!fs::read_to_string(&out).unwrap().contains("abcd"));
         assert_eq!(s.import_json(&out).unwrap(), (0, 1));
         s.remove(id);
@@ -269,6 +335,51 @@ mod tests {
         fs::write(&file, "{broken").unwrap();
         assert!(Store::load(file.clone()).is_err());
         assert_eq!(fs::read_to_string(&file).unwrap(), "{broken");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn encrypted_sharing() {
+        let dir = std::env::temp_dir().join(format!("rdptabs-share-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let mut a = Store::load(dir.join("a.json")).unwrap();
+        let with = |name: &str, group: &str, password: Option<&str>| Connection {
+            group: group.into(),
+            username: "u".into(),
+            password: password.map(|p| crypto::protect(p).unwrap()),
+            ..conn(name, "h")
+        };
+        a.upsert(with("一", "財務", Some("P@ss 密碼")));
+        a.upsert(with("二", "財務", None));
+        a.upsert(with("三", "其他", Some("other-secret")));
+        a.upsert(Connection { password: Some("00FF".into()), ..with("壞", "財務", None) });
+
+        let out = dir.join("out.rdptabs");
+        let pass = "分享密碼-1234567";
+        assert_eq!(a.export_encrypted(&out, Some("財務"), pass).unwrap(), ["壞"]);
+        let file = fs::read(&out).unwrap();
+        let text = String::from_utf8_lossy(&file);
+        assert!(!text.contains("P@ss") && !text.contains("財務"));
+
+        let mut b = Store::load(dir.join("b.json")).unwrap();
+        assert!(b.import_encrypted(&file, "wrong", true).is_err());
+        assert!(b.connections.is_empty());
+        assert_eq!(b.import_encrypted(&file, pass, false).unwrap(), Imported { added: 3, ..Default::default() });
+        let plain = |s: &Store, i: usize| s.connections[i].password.as_deref().map(|p| crypto::unprotect(p).unwrap());
+        assert_eq!(plain(&b, 0).as_deref(), Some("P@ss 密碼"));
+        assert_eq!(plain(&b, 1), None);
+
+        // 已有密碼時不取代，除非使用者要求；沒有密碼時補上
+        b.connections[0].password = Some(crypto::protect("mine").unwrap());
+        b.connections[0].notes = "我的備註".into();
+        assert_eq!(b.import_encrypted(&file, pass, false).unwrap(), Imported { skipped: 3, ..Default::default() });
+        assert_eq!(plain(&b, 0).as_deref(), Some("mine"));
+        assert_eq!(b.import_encrypted(&file, pass, true).unwrap(), Imported { updated: 1, skipped: 2, ..Default::default() });
+        assert_eq!(plain(&b, 0).as_deref(), Some("P@ss 密碼"));
+        assert_eq!(b.connections[0].notes, "我的備註");
+        b.connections[0].password = None;
+        assert_eq!(b.import_encrypted(&file, pass, false).unwrap().updated, 1);
+        assert_eq!(b.connections.len(), 3);
         fs::remove_dir_all(&dir).unwrap();
     }
 }
