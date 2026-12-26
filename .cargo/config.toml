@@ -2,3 +2,7 @@
 # 若已自行安裝 CMake 並設定環境變數 CMAKE，會以環境變數為準。
 [env]
 CMAKE = "C:/Program Files (x86)/Microsoft Visual Studio/18/BuildTools/Common7/IDE/CommonExtensions/Microsoft/CMake/CMake/bin/cmake.exe"
+
+# 把 VC++ 執行階段編進 exe，目標電腦不需要另外安裝
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
