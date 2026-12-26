@@ -15,7 +15,7 @@ use ironrdp_cliprdr::{
     },
 };
 use ironrdp_server::{
-    BitmapUpdate, Credentials, DesktopSize, DisplayContext, DisplayUpdate, KeyboardEvent, MouseEvent, PixelFormat,
+    BitmapUpdate, Credentials, DesktopSize, DisplayContext, DisplayUpdate, KeyboardEvent, MouseEvent, PixelFormat, RGBAPointer,
     CliprdrServerFactory, RdpServer, RdpServerDisplay, ServerEvent, ServerEventSender, RdpServerDisplayUpdates, RdpServerInputHandler, ServerResult, TlsIdentityCtx,
 };
 
@@ -107,6 +107,7 @@ struct Updates {
     size: DesktopSize,
     shared: Arc<Mutex<DesktopSize>>,
     sent: bool,
+    pointer_sent: bool,
 }
 
 /// 左上紅、右上綠、左下藍、右下白
@@ -122,6 +123,11 @@ pub fn color(x: u16, y: u16, w: u16, h: u16) -> [u8; 3] {
 #[async_trait::async_trait]
 impl RdpServerDisplayUpdates for Updates {
     async fn next_update(&mut self) -> ServerResult<Option<DisplayUpdate>> {
+        if self.sent && !self.pointer_sent {
+            self.pointer_sent = true;
+            let data = [255, 0, 255, 255].repeat(32 * 32);
+            return Ok(Some(DisplayUpdate::RGBAPointer(RGBAPointer { cache_index: 0, width: 32, height: 32, hot_x: 3, hot_y: 5, data })));
+        }
         while self.sent {
             tokio::time::sleep(Duration::from_millis(20)).await;
             let now = *self.shared.lock().unwrap();
@@ -161,7 +167,7 @@ impl RdpServerDisplay for Display {
         client
     }
     async fn updates(&mut self, _: DisplayContext) -> ServerResult<Box<dyn RdpServerDisplayUpdates>> {
-        Ok(Box::new(Updates { size: *self.0.lock().unwrap(), shared: Arc::clone(&self.0), sent: false }))
+        Ok(Box::new(Updates { size: *self.0.lock().unwrap(), shared: Arc::clone(&self.0), sent: false, pointer_sent: false }))
     }
     fn request_layout(&mut self, layout: ironrdp_displaycontrol::pdu::DisplayControlMonitorLayout) {
         if let Some(m) = layout.monitors().first() {

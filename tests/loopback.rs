@@ -10,7 +10,7 @@ use std::{
 
 use ironrdp::input::{MouseButton, MousePosition, Operation, Scancode};
 use rdp_tabs::{
-    session::{Event, Params, Session},
+    session::{Event, Params, Pointer, Session},
     trust::TrustStore,
 };
 
@@ -118,6 +118,9 @@ fn full_session() {
     let mut s = f.start(support::PASSWORD);
     connected(&s);
     wait("初始畫面", || shows_pattern(&s, 800, 600));
+    wait("遠端指標", || {
+        s.events.try_iter().any(|e| matches!(e, Event::Pointer(Pointer::Bitmap(p)) if (p.width, p.height, p.hotspot_x, p.hotspot_y) == (32, 32, 3, 5)))
+    });
 
     s.push(Operation::MouseMove(MousePosition { x: 1, y: 1 }));
     s.push(Operation::MouseMove(MousePosition { x: 123, y: 45 }));

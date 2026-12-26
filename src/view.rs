@@ -2,7 +2,7 @@
 
 use std::time::{Duration, Instant};
 
-use eframe::egui::{self, Color32, ColorImage, CursorIcon, Pos2, Rect, Sense, TextureHandle, TextureOptions, Vec2};
+use eframe::egui::{self, Color32, ColorImage, CursorIcon, CustomCursorImage, Pos2, Rect, Sense, TextureHandle, TextureOptions, Vec2};
 use ironrdp::input::{MouseButton, MousePosition, Operation, Scancode, WheelRotations};
 
 use crate::{
@@ -20,11 +20,45 @@ pub enum Shortcut {
     PreviousTab,
 }
 
+/// 要顯示的系統指標。使用真正的系統指標而不是畫在畫面上，
+/// 否則在遠端桌面裡再執行本程式時，外層會同時看到兩個指標。
+#[derive(Clone, Debug, Default, PartialEq)]
+enum Cursor {
+    #[default]
+    Arrow,
+    Hidden,
+    Image(CustomCursorImage),
+}
+
+impl From<&Pointer> for Cursor {
+    fn from(pointer: &Pointer) -> Self {
+        let p = match pointer {
+            Pointer::Default => return Self::Arrow,
+            Pointer::Hidden => return Self::Hidden,
+            Pointer::Bitmap(p) => p,
+        };
+        // 主機也會以空白或全透明的圖案表示隱藏
+        if p.bitmap_data.chunks_exact(4).all(|px| px[3] == 0) {
+            return Self::Hidden;
+        }
+        if p.bitmap_data.len() != usize::from(p.width) * usize::from(p.height) * 4 {
+            return Self::Arrow;
+        }
+        Self::Image(CustomCursorImage {
+            rgba: p.bitmap_data.as_slice().into(),
+            size: [p.width, p.height],
+            // 熱點超出圖案時系統會拒絕建立指標
+            hotspot: [p.hotspot_x.min(p.width - 1), p.hotspot_y.min(p.height - 1)],
+        })
+    }
+}
+
 #[derive(Default)]
 pub struct View {
     texture: Option<TextureHandle>,
-    pointer: Option<(TextureHandle, Vec2)>,
-    pointer_hidden: bool,
+    cursor: Cursor,
+    /// 尚未套用的新指標
+    new_pointer: Option<Pointer>,
     had_focus: bool,
     /// 目前從遠端畫面內按下、尚未放開的滑鼠按鍵數
     buttons_down: u32,
@@ -38,19 +72,8 @@ impl View {
         Self { sent_size: initial, ..Default::default() }
     }
 
-    pub fn set_pointer(&mut self, ctx: &egui::Context, pointer: &Pointer) {
-        self.pointer_hidden = matches!(pointer, Pointer::Hidden);
-        self.pointer = match pointer {
-            Pointer::Bitmap(p) if p.width > 0 && p.height > 0 => {
-                let size = [usize::from(p.width), usize::from(p.height)];
-                (p.bitmap_data.len() == size[0] * size[1] * 4).then(|| {
-                    let image = ColorImage::from_rgba_unmultiplied(size, &p.bitmap_data);
-                    let hotspot = Vec2::new(f32::from(p.hotspot_x), f32::from(p.hotspot_y));
-                    (ctx.load_texture("pointer", image, TextureOptions::NEAREST), hotspot)
-                })
-            }
-            _ => None,
-        };
+    pub fn set_pointer(&mut self, pointer: Pointer) {
+        self.new_pointer = Some(pointer);
     }
 
     /// 是否已有遠端畫面可顯示。
@@ -96,6 +119,11 @@ impl View {
     ) -> Option<Shortcut> {
         let ctx = ui.ctx().clone();
         self.upload(&ctx, session);
+        if let Some(p) = self.new_pointer.take() {
+            // egui 以記憶體位址判斷指標是否改變。每個畫面最多換一次，且先建立新的再釋放舊的，
+            // 新圖案才不會用到舊圖案的位址而被當成沒有改變
+            self.cursor = Cursor::from(&p);
+        }
         let area = ui.available_rect_before_wrap();
         let response = ui.interact(area, ui.scope_id().with("remote"), Sense::click_and_drag());
         ui.painter().rect_filled(area, 0.0, Color32::BLACK);
@@ -154,14 +182,11 @@ impl View {
             ctx.request_repaint_after(Duration::from_millis(5));
         }
 
-        if enabled && let Some(pos) = response.hover_pos().filter(|p| rect.contains(*p)) {
-            if let Some((image, hotspot)) = &self.pointer {
-                ctx.set_cursor_icon(CursorIcon::None);
-                let min = pos - *hotspot / ppp;
-                let at = Rect::from_min_size(min, image.resolution_vec2() / ppp);
-                ui.painter().image(image.id(), at, uv, Color32::WHITE);
-            } else if self.pointer_hidden {
-                ctx.set_cursor_icon(CursorIcon::None);
+        if enabled && response.hover_pos().is_some_and(|p| rect.contains(p)) {
+            match &self.cursor {
+                Cursor::Arrow => {}
+                Cursor::Hidden => ctx.set_cursor_icon(CursorIcon::None),
+                Cursor::Image(image) => ctx.set_cursor_image(Some(image.clone())),
             }
         }
         shortcut
@@ -320,6 +345,10 @@ impl Held {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use ironrdp::graphics::pointer::DecodedPointer;
+
     use super::*;
 
     #[test]
@@ -327,5 +356,20 @@ mod tests {
         let area = Rect::from_min_size(Pos2::new(10.0, 20.0), Vec2::new(100.0, 100.0));
         assert_eq!(fit(area, Vec2::new(50.0, 20.0)), Rect::from_min_size(Pos2::new(35.0, 60.0), Vec2::new(50.0, 20.0)));
         assert_eq!(fit(area, Vec2::new(200.0, 100.0)), Rect::from_min_size(Pos2::new(10.0, 45.0), Vec2::new(100.0, 50.0)));
+    }
+
+    #[test]
+    fn remote_pointer_becomes_system_cursor() {
+        let bitmap = |width, height, hotspot_x, data: &[u8]| {
+            Cursor::from(&Pointer::Bitmap(Arc::new(DecodedPointer { width, height, hotspot_x, hotspot_y: 0, bitmap_data: data.to_vec() })))
+        };
+        assert_eq!(Cursor::from(&Pointer::Default), Cursor::Arrow);
+        assert_eq!(Cursor::from(&Pointer::Hidden), Cursor::Hidden);
+        // 空白與全透明的圖案都是隱藏，不可顯示成箭頭
+        assert_eq!(bitmap(0, 0, 0, &[]), Cursor::Hidden);
+        assert_eq!(bitmap(2, 1, 0, &[9, 9, 9, 0, 0, 0, 0, 0]), Cursor::Hidden);
+        assert_eq!(bitmap(2, 2, 0, &[1, 2, 3, 255]), Cursor::Arrow);
+        let Cursor::Image(image) = bitmap(2, 1, 7, &[1, 2, 3, 255, 0, 0, 0, 0]) else { panic!() };
+        assert_eq!((image.size, image.hotspot, image.rgba.len()), ([2, 1], [1, 0], 8));
     }
 }

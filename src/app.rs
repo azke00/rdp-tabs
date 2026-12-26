@@ -374,7 +374,7 @@ impl App {
         ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(on));
     }
 
-    fn poll(&mut self, ctx: &egui::Context) {
+    fn poll(&mut self) {
         for tab in &mut self.tabs {
             let Some(session) = &tab.session else { continue };
             let (mut ended, mut cert) = (false, None);
@@ -382,7 +382,7 @@ impl App {
                 match event {
                     Event::Connected => tab.status = Status::Connected,
                     Event::Reconnecting { attempt, max } => tab.status = Status::Reconnecting(attempt, max),
-                    Event::Pointer(p) => tab.view.set_pointer(ctx, &p),
+                    Event::Pointer(p) => tab.view.set_pointer(p),
                     Event::Certificate { server, fingerprint, reason, changed } => {
                         cert = Some(CertPrompt { server, fingerprint, reason, changed });
                     }
@@ -1315,7 +1315,7 @@ fn cert_prompt(ui: &mut egui::Ui, tab: &mut Tab, trust: &TrustStore, message: &m
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        self.poll(&ctx);
+        self.poll();
         if !self.fullscreen {
             Panel::top("tabs").show(ui, |ui| self.tab_bar(ui));
             if self.show_list {
