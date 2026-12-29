@@ -21,16 +21,7 @@ pub fn create(file: &Path) -> io::Result<()> {
     }
     let dir = folder(file);
     fs::create_dir_all(&dir)?;
-    // SAFETY: SYSTEMTIME 為純數值結構，由系統填入。
-    let t = unsafe {
-        let mut t = std::mem::zeroed();
-        GetLocalTime(&mut t);
-        t
-    };
-    let stamp = format!(
-        "{:04}{:02}{:02}-{:02}{:02}{:02}-{:03}",
-        t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, t.wMilliseconds
-    );
+    let stamp = stamp();
     fs::copy(file, dir.join(format!("{PREFIX}{stamp}{SUFFIX}")))?;
     for stamp in expired(&stamps(&dir)) {
         fs::remove_file(dir.join(format!("{PREFIX}{stamp}{SUFFIX}")))?;
@@ -43,11 +34,31 @@ pub fn list(file: &Path) -> Vec<(PathBuf, String)> {
     let dir = folder(file);
     stamps(&dir)
         .into_iter()
-        .map(|s| {
-            let label = format!("{}-{}-{} {}:{}:{}", &s[..4], &s[4..6], &s[6..8], &s[9..11], &s[11..13], &s[13..15]);
-            (dir.join(format!("{PREFIX}{s}{SUFFIX}")), label)
-        })
+        .map(|s| (dir.join(format!("{PREFIX}{s}{SUFFIX}")), label(&s)))
         .collect()
+}
+
+/// 顯示用的目前時間。
+pub fn now() -> String {
+    label(&stamp())
+}
+
+/// 目前時間，格式為檔名使用的 `YYYYMMDD-HHMMSS-mmm`。
+fn stamp() -> String {
+    // SAFETY: SYSTEMTIME 為純數值結構，由系統填入。
+    let t = unsafe {
+        let mut t = std::mem::zeroed();
+        GetLocalTime(&mut t);
+        t
+    };
+    format!(
+        "{:04}{:02}{:02}-{:02}{:02}{:02}-{:03}",
+        t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, t.wMilliseconds
+    )
+}
+
+fn label(s: &str) -> String {
+    format!("{}-{}-{} {}:{}:{}", &s[..4], &s[4..6], &s[6..8], &s[9..11], &s[11..13], &s[13..15])
 }
 
 fn folder(file: &Path) -> PathBuf {

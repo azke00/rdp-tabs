@@ -2,14 +2,17 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs,
+    fs, io,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, mpsc},
+    thread,
 };
 
 use eframe::egui::{self, Align, Color32, Key, Layout, Modal, Panel, RichText, TextEdit};
 
 use crate::{
+    backup,
+    check::{self, Attempt},
     crypto, keyboard,
     model::{Batch, Connection, Imported, Store, parse_address, write_json},
     rdpfile,
@@ -24,6 +27,8 @@ const AMBER: Color32 = Color32::from_rgb(220, 160, 50);
 const GREEN: Color32 = Color32::from_rgb(70, 180, 100);
 const TAB_HEIGHT: f32 = 30.0;
 const MAX_RECENT: usize = 8;
+/// 連線測試的類型與帶入的連接埠；不在其中的都算「其它」
+const CHECK_KINDS: [(&str, &str); 2] = [("SQL Server", "1433"), ("遠端桌面", "3389")];
 
 enum Status {
     Connecting,
@@ -115,6 +120,26 @@ struct RestoreDialog {
     selected: usize,
 }
 
+type CheckResult = io::Result<Vec<Attempt>>;
+
+struct CheckDialog {
+    host: String,
+    port: String,
+    /// 帶入的連線所設定的 (主機, RD 閘道)
+    gateway: Option<(String, String)>,
+    focus: bool,
+    error: String,
+    /// 測試中的主機、連接埠與結果
+    running: Option<(String, u16, mpsc::Receiver<CheckResult>)>,
+    /// 最近一次的結論
+    outcome: Option<(String, Color32)>,
+}
+
+struct CheckRecord {
+    title: String,
+    result: CheckResult,
+}
+
 pub struct App {
     // 欄位依宣告順序釋放：分頁（連線）必須早於 runtime
     tabs: Vec<Tab>,
@@ -132,6 +157,9 @@ pub struct App {
     batch: Option<BatchDialog>,
     restore: Option<RestoreDialog>,
     delete: Option<BTreeSet<u64>>,
+    check: Option<CheckDialog>,
+    /// 這次執行期間的連線測試，由新到舊
+    checks: Vec<CheckRecord>,
     /// 清單是否在多選模式
     multi: bool,
     selected: BTreeSet<u64>,
@@ -150,6 +178,7 @@ enum Action {
     Connect(u64),
     Edit(Connection),
     Favorite(u64),
+    Check(u64),
     Delete(u64),
 }
 
@@ -175,6 +204,8 @@ impl App {
             batch: None,
             restore: None,
             delete: None,
+            check: None,
+            checks: Vec::new(),
             multi: false,
             selected: BTreeSet::new(),
             // 只是方便使用的紀錄，損毀時重新開始即可
@@ -249,6 +280,7 @@ impl App {
             || self.batch.is_some()
             || self.restore.is_some()
             || self.delete.is_some()
+            || self.check.is_some()
             || self.message.is_some()
     }
 
@@ -439,6 +471,9 @@ impl App {
                 self.selected.clear();
             }
         });
+        if ui.button("連線測試…").on_hover_text("測試這台電腦連不連得到某個主機的連接埠").clicked() {
+            self.check = Some(CheckDialog::new(String::new(), CHECK_KINDS[0].1.into()));
+        }
         let r = ui.add(TextEdit::singleline(&mut self.quick).hint_text("快速連線：主機[:連接埠]").desired_width(f32::INFINITY));
         if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) && !self.quick.trim().is_empty() {
             self.quick_connect(&ctx);
@@ -527,6 +562,11 @@ impl App {
             }
             Some(Action::Edit(c)) => self.edit(c),
             Some(Action::Delete(id)) => self.delete = Some(BTreeSet::from([id])),
+            Some(Action::Check(id)) => {
+                if let Some(c) = self.store.get(id) {
+                    self.check = Some(CheckDialog::for_connection(&ctx, c));
+                }
+            }
             Some(Action::Favorite(id)) => {
                 if let Some(mut c) = self.store.get(id).cloned() {
                     c.favorite = !c.favorite;
@@ -687,6 +727,11 @@ impl App {
                             if ui.button("使用其他帳號或密碼…").clicked() {
                                 reconnect = Some((tab.conn.clone(), true));
                             }
+                            if ui.button("連線測試…").on_hover_text("測試這台電腦連不連得到主機的連接埠").clicked() {
+                                // 與重新連線相同，使用清單中的最新設定
+                                let c = self.store.get(tab.conn.id).unwrap_or(&tab.conn);
+                                self.check = Some(CheckDialog::for_connection(&ctx, c));
+                            }
                             close = ui.button("關閉分頁").clicked();
                         }
                         Status::Reconnecting(n, max) => {
@@ -770,6 +815,7 @@ impl App {
         self.login_dialog(ctx);
         self.export_dialog(ctx);
         self.unlock_dialog(ctx);
+        self.check_dialog(ctx);
     }
 
     fn batch_dialog(&mut self, ctx: &egui::Context) {
@@ -1040,6 +1086,84 @@ impl App {
         }
     }
 
+    fn check_dialog(&mut self, ctx: &egui::Context) {
+        let Some(d) = &mut self.check else { return };
+        if let Some((host, port, rx)) = &d.running
+            && let Ok(result) = rx.try_recv()
+        {
+            d.outcome = Some(check_outcome(&result));
+            self.checks.insert(0, CheckRecord { title: format!("{}　{host}　連接埠 {port}", backup::now()), result });
+            d.running = None;
+        }
+        let r = Modal::new(egui::Id::unique("check")).show(ctx, |ui| {
+            ui.set_width(480.0);
+            ui.heading("連線測試");
+            ui.weak("從這台電腦測試連不連得到主機的連接埠，不會登入。");
+            ui.add_space(6.0);
+            let mut enter = false;
+            egui::Grid::new("check").num_columns(2).spacing([10.0, 8.0]).show(ui, |ui| {
+                ui.label("類型");
+                ui.horizontal(|ui| {
+                    let mut known = false;
+                    for (name, port) in CHECK_KINDS {
+                        let on = d.port.trim() == port;
+                        known |= on;
+                        if ui.radio(on, name).clicked() {
+                            d.port = port.into();
+                        }
+                    }
+                    if ui.radio(!known, "其它").clicked() && known {
+                        d.port.clear();
+                    }
+                });
+                ui.end_row();
+                ui.label("主機");
+                let host = ui.add(TextEdit::singleline(&mut d.host).hint_text("主機名稱或 IP，可加 :連接埠").desired_width(380.0));
+                if std::mem::take(&mut d.focus) {
+                    host.request_focus();
+                }
+                ui.end_row();
+                ui.label("連接埠");
+                let port = ui.add(TextEdit::singleline(&mut d.port).desired_width(70.0));
+                ui.end_row();
+                enter = (host.lost_focus() || port.lost_focus()) && ui.input(|i| i.key_pressed(Key::Enter));
+            });
+            ui.add_space(6.0);
+            if d.running.is_some() {
+                ui.horizontal(|ui| (ui.spinner(), ui.label("測試中…")));
+            } else if !d.error.is_empty() {
+                ui.colored_label(RED, &d.error);
+            } else if let Some((text, color)) = &d.outcome {
+                ui.label(RichText::new(text).heading().strong().color(*color));
+            }
+            if let Some((host, gateway)) = &d.gateway
+                && d.host.trim() == host
+            {
+                ui.colored_label(AMBER, format!("這筆連線設定了 RD 閘道（{gateway}）。這裡測的是直接連線，不代表經由閘道的結果。"));
+            }
+            if !self.checks.is_empty() {
+                ui.separator();
+                egui::ScrollArea::vertical().max_height(220.0).auto_shrink([false, true]).show(ui, |ui| {
+                    for record in &self.checks {
+                        check_record(ui, record);
+                    }
+                });
+            }
+            ui.add_space(6.0);
+            let idle = d.running.is_none();
+            ui.horizontal(|ui| {
+                let ok = ui.add_enabled(idle, egui::Button::new("測試")).clicked();
+                (ok || (enter && idle), ui.button("關閉").clicked())
+            })
+            .inner
+        });
+        if r.inner.0 {
+            d.start(ctx);
+        } else if r.inner.1 || (!r.backdrop_response.clicked() && r.should_close()) {
+            self.check = None;
+        }
+    }
+
     fn editor_dialog(&mut self, ctx: &egui::Context) {
         let Some(e) = &mut self.editor else { return };
         let r = Modal::new(egui::Id::unique("editor")).show(ctx, |ui| {
@@ -1156,6 +1280,83 @@ impl App {
     }
 }
 
+impl CheckDialog {
+    fn new(host: String, port: String) -> Self {
+        Self { host, port, gateway: None, focus: true, error: String::new(), running: None, outcome: None }
+    }
+
+    /// 帶入連線的主機並立即測試。
+    fn for_connection(ctx: &egui::Context, c: &Connection) -> Self {
+        let mut d = Self::new(c.host.clone(), c.port.to_string());
+        d.gateway = (!c.gateway.is_empty()).then(|| (c.host.clone(), c.gateway.clone()));
+        d.start(ctx);
+        d
+    }
+
+    /// 檢查輸入，再到背景執行緒測試。
+    fn start(&mut self, ctx: &egui::Context) {
+        self.focus = true;
+        self.outcome = None;
+        let Some((host, typed_port)) = check::parse_address(self.host.trim()) else {
+            self.error = "位址格式不對，例如 10.0.0.12 或 db.example.com".into();
+            return;
+        };
+        // 位址後面帶了連接埠就搬到下面的欄位，讓畫面和實際測的一致
+        if let Some(port) = typed_port {
+            self.host.clone_from(&host);
+            self.port = port.to_string();
+        }
+        let Some(port) = check::parse_port(self.port.trim()) else {
+            self.error = "連接埠必須介於 1 到 65535".into();
+            return;
+        };
+        self.error.clear();
+        let (tx, rx) = mpsc::channel();
+        let (target, wake) = (host.clone(), ctx.clone());
+        // 不用 tokio 的 spawn_blocking：關閉程式時 runtime 會等它逾時
+        let spawned = thread::Builder::new().name("check".into()).spawn(move || {
+            // 失敗代表對話框已關閉，不需處理
+            let _ = tx.send(check::check(&target, port));
+            wake.request_repaint();
+        });
+        match spawned {
+            Ok(_) => self.running = Some((host, port, rx)),
+            Err(e) => self.error = format!("無法開始測試：{e}"),
+        }
+    }
+}
+
+/// 最後測的位址決定整體結果，因為測到通就會停。
+fn check_outcome(result: &CheckResult) -> (String, Color32) {
+    match result.as_ref().map(|attempts| attempts.last()) {
+        Ok(Some(Attempt { outcome, .. })) if outcome.is_open() => (format!("{}　{outcome}", outcome.label()), GREEN),
+        Ok(Some(Attempt { outcome, .. })) => (outcome.label().into(), RED),
+        Ok(None) | Err(_) => ("查不到這個名稱".into(), RED),
+    }
+}
+
+fn check_record(ui: &mut egui::Ui, record: &CheckRecord) {
+    ui.label(&record.title);
+    match &record.result {
+        Ok(attempts) => {
+            for Attempt { address, outcome } in attempts {
+                let color = if outcome.is_open() { GREEN } else { RED };
+                ui.horizontal_wrapped(|ui| {
+                    ui.colored_label(color, outcome.label());
+                    ui.weak(format!("{address}　{outcome}"));
+                });
+            }
+        }
+        Err(e) => {
+            ui.horizontal_wrapped(|ui| {
+                ui.colored_label(RED, "查不到");
+                ui.weak(format!("DNS 找不到這個名稱，可能是打錯字或要先連 VPN（{e}）"));
+            });
+        }
+    }
+    ui.add_space(4.0);
+}
+
 /// 畫一個分頁，回傳 (分頁, 關閉鈕) 的回應。
 fn tab_button(ui: &mut egui::Ui, name: &str, status: Color32, active: bool) -> (egui::Response, egui::Response) {
     const MAX_TEXT: f32 = 180.0;
@@ -1242,6 +1443,7 @@ fn connection_row(ui: &mut egui::Ui, c: &Connection, action: &mut Option<Action>
             ("連線", (|c| Action::Connect(c.id)) as fn(&Connection) -> Action),
             (favorite, |c| Action::Favorite(c.id)),
             ("編輯…", |c| Action::Edit(c.clone())),
+            ("連線測試…", |c| Action::Check(c.id)),
             ("建立複本…", |c| Action::Edit(Connection { id: 0, name: format!("{} - 複本", c.name), favorite: false, ..c.clone() })),
             ("刪除…", |c| Action::Delete(c.id)),
         ] {
