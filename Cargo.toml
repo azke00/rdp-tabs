@@ -22,13 +22,16 @@ sha2 = "0.10"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "macros"] }
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
+    "Win32_Graphics_Gdi",
     "Win32_Security_Cryptography",
     "Win32_System_Ole",
     "Win32_System_SystemInformation",
+    "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
-winit = { version = "0.30", default-features = false }
+winit = { version = "0.30", default-features = false, features = ["rwh_06"] }
 
 [dev-dependencies]
 arboard = { version = "3", default-features = false }
@@ -39,7 +42,7 @@ ironrdp-displaycontrol = "0.12"
 # 關閉預設功能：否則 Cargo 合併功能後，用戶端會宣告自己沒有解碼器的 QOI 格式
 ironrdp-server = { version = "0.15", default-features = false, features = ["helper", "rayon", "rustls-aws-lc-rs"] }
 rcgen = "0.14"
-windows-sys = { version = "0.61", features = ["Win32_Graphics_Gdi", "Win32_Security", "Win32_System_StationsAndDesktops"] }
+windows-sys = { version = "0.61", features = ["Win32_Security", "Win32_System_StationsAndDesktops"] }
 
 [build-dependencies]
 winresource = { version = "0.1", default-features = false }

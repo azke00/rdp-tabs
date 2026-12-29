@@ -7,5 +7,6 @@ pub mod model;
 pub mod rdpfile;
 pub mod session;
 pub mod share;
+pub mod titlebar;
 pub mod trust;
 pub mod view;

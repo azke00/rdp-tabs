@@ -3,8 +3,11 @@
 use std::path::PathBuf;
 
 use eframe::egui;
-use rdp_tabs::{app::App, keyboard};
-use winit::platform::windows::EventLoopBuilderExtWindows as _;
+use rdp_tabs::{app::App, keyboard, titlebar};
+use winit::{
+    platform::windows::EventLoopBuilderExtWindows as _,
+    raw_window_handle::{HasWindowHandle as _, RawWindowHandle},
+};
 
 fn main() {
     if let Err(e) = run() {
@@ -41,6 +44,9 @@ fn run() -> Result<(), String> {
         options,
         Box::new(|cc| {
             app.setup(&cc.egui_ctx);
+            if let Ok(RawWindowHandle::Win32(h)) = cc.window_handle().map(|h| h.as_raw()) {
+                titlebar::install(h.hwnd.get());
+            }
             Ok(Box::new(app))
         }),
     )

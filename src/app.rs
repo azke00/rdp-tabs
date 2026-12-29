@@ -17,7 +17,7 @@ use crate::{
     model::{Batch, Connection, Imported, Store, parse_address, write_json},
     rdpfile,
     session::{Event, Params, Session, valid_size},
-    share,
+    share, titlebar,
     trust::TrustStore,
     view::{Shortcut, View, scale_percent},
 };
@@ -26,6 +26,12 @@ const RED: Color32 = Color32::from_rgb(220, 80, 70);
 const AMBER: Color32 = Color32::from_rgb(220, 160, 50);
 const GREEN: Color32 = Color32::from_rgb(70, 180, 100);
 const TAB_HEIGHT: f32 = 30.0;
+/// 縮小、放大、關閉鈕各自的寬度
+const WINDOW_BUTTON: f32 = 46.0;
+/// 分頁再多也保留給拖曳視窗的寬度
+const DRAG_WIDTH: f32 = 60.0;
+/// 分頁對齊遠端畫面時至少保留的寬度；視窗太窄就不對齊
+const MIN_TABS_WIDTH: f32 = 230.0;
 const MAX_RECENT: usize = 8;
 /// 連線測試的類型與帶入的連接埠；不在其中的都算「其它」
 const CHECK_KINDS: [(&str, &str); 2] = [("SQL Server", "1433"), ("遠端桌面", "3389")];
@@ -168,6 +174,8 @@ pub struct App {
     recent_path: PathBuf,
     message: Option<String>,
     show_list: bool,
+    /// 清單的右緣，也就是遠端畫面的左緣
+    list_right: f32,
     fullscreen: bool,
     grab_focus: bool,
     /// 遠端畫面區域的大小（實體像素），用於決定新連線的解析度
@@ -213,6 +221,7 @@ impl App {
             recent_path: dir.join("recent.json"),
             message: None,
             show_list: true,
+            list_right: 0.0,
             fullscreen: false,
             grab_focus: false,
             area: (1280.0, 720.0),
@@ -403,6 +412,8 @@ impl App {
     fn set_fullscreen(&mut self, ctx: &egui::Context, on: bool) {
         self.fullscreen = on;
         self.grab_focus = true;
+        // 縮到最小後若由其他程式還原，winit 仍以為是最小化而不切換視窗樣式，先讓它更正狀態
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
         ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(on));
     }
 
@@ -471,9 +482,6 @@ impl App {
                 self.selected.clear();
             }
         });
-        if ui.button("連線測試…").on_hover_text("測試這台電腦連不連得到某個主機的連接埠").clicked() {
-            self.check = Some(CheckDialog::new(String::new(), CHECK_KINDS[0].1.into()));
-        }
         let r = ui.add(TextEdit::singleline(&mut self.quick).hint_text("快速連線：主機[:連接埠]").desired_width(f32::INFINITY));
         if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) && !self.quick.trim().is_empty() {
             self.quick_connect(&ctx);
@@ -612,15 +620,23 @@ impl App {
         }
     }
 
-    fn tab_bar(&mut self, ui: &mut egui::Ui) {
+    /// 畫清單鈕、分頁與工具鈕，回傳分頁左右兩側空白處的水平範圍。
+    fn tab_bar(&mut self, ui: &mut egui::Ui) -> [egui::Rangef; 2] {
         let ctx = ui.ctx().clone();
         let (mut select, mut close) = (None, None);
+        let mut blank = [egui::Rangef::NOTHING; 2];
+        // 全螢幕時沒有視窗按鈕，也不能拖曳
+        let (buttons, drag) = if self.fullscreen { (0.0, 0.0) } else { (3.0 * WINDOW_BUTTON, DRAG_WIDTH) };
         ui.horizontal(|ui| {
             ui.set_min_height(TAB_HEIGHT);
             if ui.selectable_label(self.show_list, "清單").on_hover_text("顯示或隱藏連線清單").clicked() {
                 self.show_list = !self.show_list;
             }
+            if ui.button("連線測試…").on_hover_text("測試這台電腦連不連得到某個主機的連接埠").clicked() {
+                self.check = Some(CheckDialog::new(String::new(), CHECK_KINDS[0].1.into()));
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.add_space(buttons);
                 let text = if self.fullscreen { "離開全螢幕" } else { "全螢幕" };
                 if ui.button(text).on_hover_text("Ctrl+Alt+Enter").clicked() {
                     self.set_fullscreen(&ctx, !self.fullscreen);
@@ -639,7 +655,12 @@ impl App {
                     }
                 }
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                    egui::ScrollArea::horizontal().show(ui, |ui| {
+                    let area = ui.max_rect();
+                    // 分頁從遠端畫面的左緣開始，不蓋在清單上方
+                    let left = if self.show_list && !self.fullscreen { self.list_right } else { 0.0 };
+                    let gap = (left - area.left()).min(area.width() - drag - MIN_TABS_WIDTH).max(0.0);
+                    ui.add_space(gap);
+                    let tabs = egui::ScrollArea::horizontal().max_width((ui.available_width() - drag).max(0.0)).show(ui, |ui| {
                         ui.spacing_mut().item_spacing.x = 3.0;
                         for (i, tab) in self.tabs.iter().enumerate() {
                             let (color, state) = match tab.status {
@@ -658,6 +679,8 @@ impl App {
                             x.on_hover_text("中斷並關閉分頁");
                         }
                     });
+                    let end = tabs.inner_rect.left() + tabs.content_size.x.min(tabs.inner_rect.width());
+                    blank = [egui::Rangef::new(area.left(), area.left() + gap), egui::Rangef::new(end, area.right())];
                 });
             });
         });
@@ -667,6 +690,7 @@ impl App {
         if let Some(i) = close {
             self.close_tab(&ctx, i);
         }
+        blank
     }
 
     fn content(&mut self, ui: &mut egui::Ui) {
@@ -1357,6 +1381,63 @@ fn check_record(ui: &mut egui::Ui, record: &CheckRecord) {
     ui.add_space(4.0);
 }
 
+/// 畫視窗右上角的縮小、放大與關閉鈕，回傳佔用的範圍。
+///
+/// 放在最上層，對話框開啟時仍可使用，與一般標題列相同。
+fn window_buttons(ctx: &egui::Context, height: f32) -> egui::Rect {
+    let (maximized, focused) = ctx.input(|i| (i.viewport().maximized == Some(true), i.focused));
+    let corner = ctx.content_rect().right_top();
+    let area = egui::Rect::from_min_size(corner - egui::vec2(3.0 * WINDOW_BUTTON, 0.0), egui::vec2(3.0 * WINDOW_BUTTON, height));
+    egui::Area::new(egui::Id::unique("window-buttons"))
+        .order(egui::Order::Tooltip)
+        .fixed_pos(area.min)
+        .constrain(false)
+        .fade_in(false)
+        .show(ctx, |ui| {
+            let mut left = area.left();
+            let mut button = |name: &str, hover: Color32| {
+                let rect = egui::Rect::from_min_size(egui::pos2(left, area.top()), egui::vec2(WINDOW_BUTTON, height));
+                left += WINDOW_BUTTON;
+                let r = ui.allocate_rect(rect, egui::Sense::click());
+                r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, name));
+                let v = ui.visuals();
+                if r.hovered() {
+                    ui.painter().rect_filled(rect, 0.0, hover);
+                }
+                let color = if r.hovered() { Color32::WHITE } else if focused { v.text_color() } else { v.weak_text_color() };
+                (r.clicked(), rect.center(), egui::Stroke::new(1.0, color), ui.painter().clone())
+            };
+            let gray = Color32::from_white_alpha(28);
+            let d = 5.0;
+
+            let (clicked, c, stroke, p) = button("縮到最小", gray);
+            p.hline(c.x - d..=c.x + d, c.y, stroke);
+            if clicked {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+            }
+
+            let (clicked, c, stroke, p) = button(if maximized { "還原" } else { "放到最大" }, gray);
+            if maximized {
+                // 後面那個方框只露出右上兩邊
+                p.rect_stroke(egui::Rect::from_min_max(c + egui::vec2(-d, -d + 2.0), c + egui::vec2(d - 2.0, d)), 1.0, stroke, egui::StrokeKind::Middle);
+                p.line(vec![c + egui::vec2(-d + 2.0, -d), c + egui::vec2(d, -d), c + egui::vec2(d, d - 2.0)], stroke);
+            } else {
+                p.rect_stroke(egui::Rect::from_center_size(c, egui::Vec2::splat(2.0 * d)), 1.0, stroke, egui::StrokeKind::Middle);
+            }
+            if clicked {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+            }
+
+            let (clicked, c, stroke, p) = button("關閉", Color32::from_rgb(196, 43, 28));
+            p.line_segment([c + egui::vec2(-d, -d), c + egui::vec2(d, d)], stroke);
+            p.line_segment([c + egui::vec2(d, -d), c + egui::vec2(-d, d)], stroke);
+            if clicked {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        });
+    area
+}
+
 /// 畫一個分頁，回傳 (分頁, 關閉鈕) 的回應。
 fn tab_button(ui: &mut egui::Ui, name: &str, status: Color32, active: bool) -> (egui::Response, egui::Response) {
     const MAX_TEXT: f32 = 180.0;
@@ -1519,9 +1600,19 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         self.poll();
         if !self.fullscreen {
-            Panel::top("tabs").show(ui, |ui| self.tab_bar(ui));
+            let bar = Panel::top("tabs").show(ui, |ui| self.tab_bar(ui));
+            let row = bar.response.rect;
+            let buttons = window_buttons(&ctx, row.height() - 1.0);
+            // 對話框開啟時分頁與工具鈕都不能點，整列都用來拖曳視窗
+            let blank = if self.dialog_open() { [egui::Rangef::new(row.left(), buttons.left()); 2] } else { bar.inner };
+            titlebar::set_drag_areas(blank.map(|x| egui::Rect::from_x_y_ranges(x, row.y_range()) * ctx.pixels_per_point()));
             if self.show_list {
-                Panel::left("list").default_size(230.0).show(ui, |ui| self.list(ui));
+                let right = Panel::left("list").default_size(230.0).show(ui, |ui| self.list(ui)).response.rect.right();
+                // 標題列已經畫好，清單寬度改變時要重畫才能對齊
+                if self.list_right != right {
+                    self.list_right = right;
+                    ctx.request_repaint();
+                }
             }
         }
         egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| self.content(ui));
