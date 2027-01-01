@@ -9,4 +9,5 @@ pub mod session;
 pub mod share;
 pub mod titlebar;
 pub mod trust;
+pub mod update;
 pub mod view;

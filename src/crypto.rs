@@ -12,26 +12,29 @@ use windows_sys::Win32::{
 pub fn protect(password: &str) -> Result<String, String> {
     let plain: Vec<u8> = password.encode_utf16().flat_map(u16::to_le_bytes).collect();
     let data = run(plain, true).map_err(|e| format!("密碼加密失敗：{e}"))?;
-    let mut hex = String::with_capacity(data.len() * 2);
-    for b in data {
-        let _ = write!(hex, "{b:02X}");
-    }
-    Ok(hex)
+    Ok(to_hex(&data))
 }
 
 pub fn unprotect(hex: &str) -> Result<String, String> {
     let bad = || "已儲存的密碼格式錯誤".to_owned();
-    if !hex.is_ascii() || hex.len() % 2 != 0 {
-        return Err(bad());
-    }
-    let raw = (0..hex.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16))
-        .collect::<Result<Vec<u8>, _>>()
-        .map_err(|_| bad())?;
-    let plain = run(raw, false).map_err(|e| format!("無法解開已儲存的密碼：{e}"))?;
+    let plain = run(from_hex(hex).ok_or_else(bad)?, false).map_err(|e| format!("無法解開已儲存的密碼：{e}"))?;
     let units: Vec<u16> = plain.chunks_exact(2).map(|p| u16::from_le_bytes([p[0], p[1]])).collect();
     String::from_utf16(&units).map_err(|_| bad())
+}
+
+pub fn to_hex(data: &[u8]) -> String {
+    let mut hex = String::with_capacity(data.len() * 2);
+    for b in data {
+        let _ = write!(hex, "{b:02X}");
+    }
+    hex
+}
+
+pub fn from_hex(hex: &str) -> Option<Vec<u8>> {
+    if !hex.is_ascii() || hex.len() % 2 != 0 {
+        return None;
+    }
+    (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).ok()).collect()
 }
 
 fn run(mut data: Vec<u8>, encrypt: bool) -> std::io::Result<Vec<u8>> {

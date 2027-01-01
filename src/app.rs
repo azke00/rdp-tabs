@@ -4,6 +4,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs, io,
     path::{Path, PathBuf},
+    process::Command,
     sync::{Arc, mpsc},
     thread,
 };
@@ -19,6 +20,7 @@ use crate::{
     session::{Event, Params, Session, valid_size},
     share, titlebar,
     trust::TrustStore,
+    update::{self, Release, Source},
     view::{Shortcut, View, scale_percent, zoom},
 };
 
@@ -152,6 +154,31 @@ struct CheckRecord {
     result: CheckResult,
 }
 
+/// 已查到的新版
+struct Update {
+    release: Release,
+    stage: Stage,
+    /// 對話框是否開啟。關閉後仍在背景下載，完成時只改變標題列的按鈕，不打斷遠端的操作
+    open: bool,
+}
+
+enum Stage {
+    Available,
+    /// 已下載的位元組數
+    Downloading(u64),
+    /// 已換上新版，重新啟動這個執行檔即可
+    Installed(PathBuf),
+    Failed(String),
+}
+
+enum UpdateEvent {
+    Found(Release),
+    Progress(u64),
+    /// 新版已放在這個執行檔旁邊
+    Downloaded(PathBuf),
+    Failed(String),
+}
+
 pub struct App {
     // 欄位依宣告順序釋放：分頁（連線）必須早於 runtime
     tabs: Vec<Tab>,
@@ -172,6 +199,8 @@ pub struct App {
     check: Option<CheckDialog>,
     /// 這次執行期間的連線測試，由新到舊
     checks: Vec<CheckRecord>,
+    update: Option<Update>,
+    update_events: (mpsc::Sender<UpdateEvent>, mpsc::Receiver<UpdateEvent>),
     /// 清單是否在多選模式
     multi: bool,
     selected: BTreeSet<u64>,
@@ -220,6 +249,8 @@ impl App {
             delete: None,
             check: None,
             checks: Vec::new(),
+            update: None,
+            update_events: mpsc::channel(),
             multi: false,
             selected: BTreeSet::new(),
             // 只是方便使用的紀錄，損毀時重新開始即可
@@ -248,6 +279,54 @@ impl App {
             }
         }
         ctx.set_fonts(fonts);
+        self.check_update(ctx);
+    }
+
+    /// 查不到（離線、被防火牆擋住）就當作沒有新版，下次啟動時再查。
+    fn check_update(&self, ctx: &egui::Context) {
+        let Some(source) = Source::official() else { return };
+        let (tx, wake) = (self.update_events.0.clone(), ctx.clone());
+        let _ = thread::Builder::new().name("update-check".into()).spawn(move || {
+            if let Ok(Some(release)) = source.check(update::CURRENT) {
+                let _ = tx.send(UpdateEvent::Found(release));
+                wake.request_repaint();
+            }
+        });
+    }
+
+    fn download_update(&mut self, ctx: &egui::Context) {
+        let (Some(source), Some(u)) = (Source::official(), &mut self.update) else { return };
+        u.stage = Stage::Downloading(0);
+        let (tx, wake, release) = (self.update_events.0.clone(), ctx.clone(), u.release.clone());
+        // 不用 tokio 的 runtime：關閉程式時會等它逾時。中途關閉只會留下還沒換上的檔案
+        let spawned = thread::Builder::new().name("update".into()).spawn(move || {
+            let send = |event| {
+                let _ = tx.send(event);
+                wake.request_repaint();
+            };
+            let result = std::env::current_exe()
+                .map_err(|e| format!("找不到執行檔的位置：{e}"))
+                .and_then(|exe| source.download(&release, &exe, |n| send(UpdateEvent::Progress(n))).map(|()| exe));
+            send(result.map_or_else(UpdateEvent::Failed, UpdateEvent::Downloaded));
+        });
+        if let Err(e) = spawned {
+            u.stage = Stage::Failed(format!("無法開始下載：{e}"));
+        }
+    }
+
+    fn poll_update(&mut self) {
+        while let Ok(event) = self.update_events.1.try_recv() {
+            match (event, &mut self.update) {
+                (UpdateEvent::Found(release), update) => *update = Some(Update { release, stage: Stage::Available, open: false }),
+                (UpdateEvent::Progress(n), Some(u)) => u.stage = Stage::Downloading(n),
+                // 在介面執行緒換檔，程式才不會在換到一半時結束
+                (UpdateEvent::Downloaded(exe), Some(u)) => {
+                    u.stage = update::swap(&exe).map_or_else(Stage::Failed, |()| Stage::Installed(exe));
+                }
+                (UpdateEvent::Failed(e), Some(u)) => u.stage = Stage::Failed(e),
+                (_, None) => {}
+            }
+        }
     }
 
     fn save(&mut self) {
@@ -296,6 +375,7 @@ impl App {
             || self.restore.is_some()
             || self.delete.is_some()
             || self.check.is_some()
+            || self.update.as_ref().is_some_and(|u| u.open)
             || self.message.is_some()
     }
 
@@ -693,6 +773,17 @@ impl App {
             if ui.button("連線測試…").on_hover_text("測試這台電腦連不連得到某個主機的連接埠").clicked() {
                 self.check = Some(CheckDialog::new(String::new(), CHECK_KINDS[0].1.into()));
             }
+            if let Some(u) = &mut self.update {
+                let text = match u.stage {
+                    Stage::Available | Stage::Failed(_) => "有新版本".to_owned(),
+                    Stage::Downloading(n) => format!("下載中 {}%", n * 100 / u.release.size.max(1)),
+                    Stage::Installed(_) => "重新啟動以更新".to_owned(),
+                };
+                let text = RichText::new(text).color(ui.visuals().hyperlink_color);
+                if ui.button(text).on_hover_text(format!("更新到 {}", u.release.version)).clicked() {
+                    u.open = true;
+                }
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.add_space(buttons);
                 let text = if self.fullscreen { "離開全螢幕" } else { "全螢幕" };
@@ -921,6 +1012,66 @@ impl App {
         self.export_dialog(ctx);
         self.unlock_dialog(ctx);
         self.check_dialog(ctx);
+        self.update_dialog(ctx);
+    }
+
+    fn update_dialog(&mut self, ctx: &egui::Context) {
+        let live = self.tabs.iter().filter(|t| t.session.is_some()).count();
+        let Some(u) = self.update.as_mut().filter(|u| u.open) else { return };
+        let r = Modal::new(egui::Id::unique("update")).show(ctx, |ui| {
+            ui.set_width(420.0);
+            ui.heading(format!("RDP Tabs {}", u.release.version));
+            ui.weak(format!("目前的版本是 {}。", update::CURRENT));
+            if !u.release.notes.is_empty() {
+                ui.add_space(6.0);
+                egui::ScrollArea::vertical().max_height(220.0).auto_shrink([false, true]).show(ui, |ui| ui.label(&u.release.notes));
+            }
+            ui.add_space(6.0);
+            let megabytes = |n: u64| n as f64 / f64::from(1 << 20);
+            let size = megabytes(u.release.size);
+            let action = match &u.stage {
+                Stage::Available => {
+                    ui.label(format!("下載大小 {size:.0} MB。下載時可以繼續使用，重新啟動後才會換成新版。"));
+                    Some("下載並更新")
+                }
+                Stage::Downloading(n) => {
+                    ui.add(egui::ProgressBar::new(*n as f32 / u.release.size.max(1) as f32).text(format!("{:.0}／{size:.0} MB", megabytes(*n))));
+                    None
+                }
+                Stage::Installed(_) => {
+                    ui.label("新版已經準備好，重新啟動後生效。");
+                    if live > 0 {
+                        ui.colored_label(AMBER, format!("重新啟動會中斷 {live} 個連線中的分頁，遠端的程式不會關閉。"));
+                    }
+                    Some("重新啟動 RDP Tabs")
+                }
+                Stage::Failed(e) => {
+                    ui.colored_label(RED, e);
+                    Some("再試一次")
+                }
+            };
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                let go = action.is_some_and(|text| ui.button(text).clicked());
+                if matches!(u.stage, Stage::Failed(_)) && ui.button("開啟下載頁").on_hover_text("自行下載執行檔，再取代目前的檔案").clicked() {
+                    update::open_download_page();
+                }
+                (go, ui.button(if action.is_some() { "稍後" } else { "在背景下載" }).clicked())
+            })
+            .inner
+        });
+        if r.inner.0 {
+            if let Stage::Installed(exe) = &u.stage {
+                match Command::new(exe).spawn() {
+                    Ok(_) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                    Err(e) => self.message = Some(format!("無法啟動新版：{e}。請關閉程式後自行開啟。")),
+                }
+            } else {
+                self.download_update(ctx);
+            }
+        } else if r.inner.1 || (!r.backdrop_response.clicked() && r.should_close()) {
+            u.open = false;
+        }
     }
 
     fn batch_dialog(&mut self, ctx: &egui::Context) {
@@ -1709,6 +1860,7 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.poll(&ctx);
+        self.poll_update();
         if !self.fullscreen {
             let bar = Panel::top("tabs").show(ui, |ui| self.tab_bar(ui));
             let row = bar.response.rect;

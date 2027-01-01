@@ -36,6 +36,7 @@ release 版以縮小 exe 為主（設定在 `Cargo.toml` 的 `[profile.release]`
   可從標題列、連線的右鍵選單或「連線已中斷」畫面開啟，也能測 SQL Server 等其他服務
 - 「清單」、「連線測試」、分頁與工具鈕都在標題列，不另外佔用一列；分頁對齊遠端畫面，空白處可拖曳視窗、雙擊放大
 - 全螢幕：滑鼠移到最上緣會出現工具列
+- 自動更新：啟動時查詢新版，標題列出現「有新版本」時按下即可更新
 
 | 快速鍵（遠端畫面有焦點時） | 作用 |
 | --- | --- |
@@ -57,6 +58,14 @@ release 版以縮小 exe 為主（設定在 `Cargo.toml` 的 `[profile.release]`
 若選了比例卻沒有變大，請先關閉分頁再連線一次；仍然沒有變大時，請勾選「由本機放大畫面」。此時向主機要求較小的桌面再放大顯示，
 任何主機都有效，但文字較模糊。
 
+### 自動更新
+
+每次啟動時會在背景向 GitHub 查詢一次新版，查不到時不會提示，也不影響使用。除了查詢本身，不會送出任何資料。
+按下「有新版本」並確認後才會下載，下載時可以繼續使用；換好之後由您決定何時重新啟動。
+
+舊版會留在同一個資料夾，檔名是 `rdp-tabs.old.exe`。新版有問題時，關閉程式後把它改回原本的檔名即可。
+執行檔放在無法寫入的位置（例如 `Program Files`）時不能自動更新，請改從下載頁取得。
+
 ## 安全
 
 - 資料存於 `%APPDATA%\RdpTabs`，可用環境變數 `RDP_TABS_DATA` 改變。
@@ -70,6 +79,8 @@ release 版以縮小 exe 為主（設定在 `Cargo.toml` 的 `[profile.release]`
   選擇記住後，憑證若改變會再次警告。等待確認時不會佔用連線，接受後才重新連線。
 - TLS 交握使用 Windows 內建的 Schannel（與 mstsc 相同，最低 TLS 1.2），因此可連上只支援較舊加密套件的主機。
   這是透過 `vendor/ironrdp-tls` 的本地修改版達成，升級 IronRDP 時需一併檢視。
+- 自動更新只接受以發佈金鑰（Ed25519）簽署的版本，並核對執行檔的 SHA-256。公鑰內含在程式裡，
+  下載來源被動手腳時不會換上別人的程式。
 - 預設強制使用 NLA。只有個別連線勾選後才允許不支援 NLA 的主機。
 
 ## 目前不支援
@@ -84,10 +95,32 @@ RD 閘道、多螢幕、磁碟機與印表機重導向、智慧卡、Microsoft E
 cargo test
 ```
 
+`tests/update.rs` 以本機的 HTTP 伺服器代替發佈儲存庫，測試簽章、下載與替換執行中的程式。
 `tests/clipboard.rs` 在獨立的 window station 測試雙向複製文字，不會動到您的剪貼簿。
 `tests/loopback.rs` 會在本機啟動 IronRDP 測試伺服器，實際走過 TLS、NLA、畫面、輸入與改變解析度。
 想手動試用可先執行 `cargo run --example test_server`，再連到 `127.0.0.1:33890`
 （測試帳號密碼在 `tests/support/mod.rs`）。
+
+## 發佈新版
+
+程式從 `src/update.rs` 的 `REPO` 所指的 GitHub Releases 取得更新。這個儲存庫必須維持公開，改成私有後所有人都收不到更新。
+
+第一次發佈前產生簽章金鑰，只做一次：
+
+```powershell
+cargo run --example release -- keygen
+```
+
+公鑰寫入 `assets/update_key.pub`，需要提交；沒有公鑰時，編譯出來的程式不會檢查更新。
+私鑰存於 `%USERPROFILE%\.rdp-tabs\update_key.private`，請另外備份，不要提交。私鑰遺失後無法再簽署更新，
+只能換一組金鑰，並請所有人手動下載一次。
+
+之後每次發佈：
+
+1. 修改 `Cargo.toml` 的 `version`（格式為 `主.次.修`），執行 `cargo update --workspace` 讓 `Cargo.lock` 跟著更新，再提交這兩個檔案
+2. 執行 `cargo run --example release -- pack "更新說明"`
+3. 依畫面指示推送提交與標籤，再把 `target\publish` 裡的兩個檔案上傳到新的 Release。要先推送標籤，
+   否則 GitHub 會把標籤打在當時的 `main`。不要勾選 pre-release，否則程式查不到
 
 ## 程式結構
 
@@ -99,6 +132,7 @@ cargo test
 | `src/app.rs` | 主視窗、清單、分頁、對話框 |
 | `src/titlebar.rs` | 把標題列的位置讓給程式自己畫 |
 | `src/trust.rs`、`src/crypto.rs` | 憑證指紋、DPAPI |
+| `src/update.rs`、`examples/release.rs` | 自動更新、簽署要發佈的版本 |
 | `src/backup.rs` | 設定檔的自動備份與保留規則 |
 | `src/share.rs` | 加密匯出檔的格式 |
 | `src/model.rs`、`src/rdpfile.rs` | 資料儲存、匯入匯出 |
