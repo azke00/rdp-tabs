@@ -1,6 +1,6 @@
 [package]
 name = "rdp-tabs"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "內嵌分頁式 RDP 連線管理工具"
 
