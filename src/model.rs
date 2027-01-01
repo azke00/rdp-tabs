@@ -21,6 +21,9 @@ fn is_true(b: &bool) -> bool {
 fn is_false(b: &bool) -> bool {
     !*b
 }
+fn is_zero(n: &u16) -> bool {
+    *n == 0
+}
 fn is_default_port(n: &u16) -> bool {
     *n == DEFAULT_PORT
 }
@@ -57,6 +60,12 @@ pub struct Connection {
     pub width: u16,
     #[serde(skip_serializing_if = "is_default_height")]
     pub height: u16,
+    /// 遠端的縮放比例（百分比）；0 表示跟隨本機
+    #[serde(skip_serializing_if = "is_zero")]
+    pub scale: u16,
+    /// 指定比例時不要求主機縮放，改為把畫面放大顯示；任何主機都有效，但文字較模糊
+    #[serde(skip_serializing_if = "is_false")]
+    pub magnify: bool,
     #[serde(skip_serializing_if = "is_true")]
     pub clipboard: bool,
     #[serde(skip_serializing_if = "is_false")]
@@ -87,6 +96,8 @@ impl Default for Connection {
             fit_window: true,
             width: DEFAULT_SIZE.0,
             height: DEFAULT_SIZE.1,
+            scale: 0,
+            magnify: false,
             clipboard: true,
             sound: false,
             admin: false,
@@ -117,6 +128,9 @@ impl Connection {
         }
         if !(200..=8192).contains(&self.width) || !(200..=8192).contains(&self.height) {
             return Err("解析度必須介於 200 到 8192".into());
+        }
+        if self.scale != 0 && !(100..=500).contains(&self.scale) {
+            return Err("縮放比例必須介於 100 到 500".into());
         }
         if self.name.is_empty() {
             self.name = self.host.clone();
@@ -181,6 +195,8 @@ pub struct Batch {
     /// 內層為 DPAPI 密文；Some(None) 表示清除
     pub password: Option<Option<String>>,
     pub fit_window: Option<bool>,
+    pub scale: Option<u16>,
+    pub magnify: Option<bool>,
     pub clipboard: Option<bool>,
     pub sound: Option<bool>,
     pub admin: Option<bool>,
@@ -241,6 +257,8 @@ impl Store {
             let mut c = c.clone();
             let set = |slot: &mut bool, value: Option<bool>| *slot = value.unwrap_or(*slot);
             set(&mut c.fit_window, edit.fit_window);
+            c.scale = edit.scale.unwrap_or(c.scale);
+            set(&mut c.magnify, edit.magnify);
             set(&mut c.clipboard, edit.clipboard);
             set(&mut c.sound, edit.sound);
             set(&mut c.admin, edit.admin);
@@ -410,6 +428,9 @@ mod tests {
         assert!(conn("a", "").normalize().is_err());
         assert!(conn("a", "x y").normalize().is_err());
         assert!(conn("a\r\nb", "x").normalize().is_err());
+        for (scale, ok) in [(0, true), (99, false), (100, true), (500, true), (501, false)] {
+            assert_eq!(Connection { scale, ..conn("a", "x") }.normalize().is_ok(), ok, "{scale}");
+        }
     }
 
     #[test]
@@ -430,6 +451,8 @@ mod tests {
             fit_window: false,
             width: 800,
             height: 600,
+            scale: 150,
+            magnify: true,
             clipboard: false,
             sound: true,
             admin: true,
@@ -532,11 +555,11 @@ mod tests {
         assert!(s.backups().is_empty());
         let original = s.connections.clone();
 
-        let edit = Batch { username: Some(" new ".into()), password: Some(Some("BB".into())), sound: Some(false), ..Default::default() };
+        let edit = Batch { username: Some(" new ".into()), password: Some(Some("BB".into())), sound: Some(false), scale: Some(150), ..Default::default() };
         assert_eq!(s.batch(&BTreeSet::from([1, 3, 99]), &edit).unwrap(), 2);
         assert_eq!(s.connections[1], original[1]);
         for i in [0, 2] {
-            let expected = Connection { username: "new".into(), password: Some("BB".into()), sound: false, ..original[i].clone() };
+            let expected = Connection { username: "new".into(), password: Some("BB".into()), sound: false, scale: 150, ..original[i].clone() };
             assert_eq!(s.connections[i], expected);
         }
         let before = s.connections.clone();

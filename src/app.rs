@@ -19,7 +19,7 @@ use crate::{
     session::{Event, Params, Session, valid_size},
     share, titlebar,
     trust::TrustStore,
-    view::{Shortcut, View, scale_percent},
+    view::{Shortcut, View, scale_percent, zoom},
 };
 
 const RED: Color32 = Color32::from_rgb(220, 80, 70);
@@ -33,6 +33,10 @@ const DRAG_WIDTH: f32 = 60.0;
 /// 分頁對齊遠端畫面時至少保留的寬度；視窗太窄就不對齊
 const MIN_TABS_WIDTH: f32 = 230.0;
 const MAX_RECENT: usize = 8;
+/// 可選的縮放百分比
+const SCALES: [u16; 7] = [100, 125, 150, 175, 200, 250, 300];
+const MAGNIFY: &str = "由本機放大畫面";
+const MAGNIFY_HINT: &str = "選了比例卻沒有變大時使用，任何主機都有效，但文字較模糊";
 /// 連線測試的類型與帶入的連接埠；不在其中的都算「其它」
 const CHECK_KINDS: [(&str, &str); 2] = [("SQL Server", "1433"), ("遠端桌面", "3389")];
 
@@ -115,6 +119,8 @@ struct BatchDialog {
     password_edit: PasswordEdit,
     password: String,
     fit_window: Option<bool>,
+    scale: Option<u16>,
+    magnify: Option<bool>,
     clipboard: Option<bool>,
     sound: Option<bool>,
     admin: Option<bool>,
@@ -333,15 +339,15 @@ impl App {
             self.recent.truncate(MAX_RECENT);
             self.save_recent();
         }
-        let size = if conn.fit_window { valid_size(self.area.0, self.area.1) } else { valid_size(conn.width.into(), conn.height.into()) };
+        let (width, height, scale) = self.desktop(ctx, &conn);
         let params = Params {
             host: conn.host.clone(),
             port: conn.port,
             username: conn.username.clone(),
             password,
-            width: size.0,
-            height: size.1,
-            scale: scale_percent(ctx.pixels_per_point()),
+            width,
+            height,
+            scale,
             keyboard_layout: keyboard::layout(),
             clipboard: conn.clipboard,
             sound: conn.sound,
@@ -350,6 +356,33 @@ impl App {
             accepted: None,
         };
         self.launch(ctx, conn, params, tab);
+    }
+
+    /// 連線時要求的寬、高與縮放百分比。
+    fn desktop(&self, ctx: &egui::Context, conn: &Connection) -> (u16, u16, u32) {
+        let (scale, magnify) = zoom(conn, ctx.pixels_per_point());
+        let (width, height) = if conn.fit_window {
+            valid_size(self.area.0 / magnify, self.area.1 / magnify)
+        } else {
+            valid_size(conn.width.into(), conn.height.into())
+        };
+        (width, height, scale)
+    }
+
+    /// 變更目前分頁的縮放比例並記住。解析度不變而只改比例時，引擎可能等不到主機回應，
+    /// 逾時後又以舊的比例連線，因此一律以新的比例重新連線。
+    fn rescale(&mut self, ctx: &egui::Context, scale: u16, magnify: bool) {
+        let Some(tab) = self.tabs.get_mut(self.active) else { return };
+        // 先中斷舊連線，兩者才不會同時使用剪貼簿
+        tab.session = None;
+        (tab.conn.scale, tab.conn.magnify) = (scale, magnify);
+        let (key, conn, params) = (tab.key, tab.conn.clone(), tab.params.clone());
+        if let Some(saved) = self.store.get(conn.id).cloned() {
+            self.store.upsert(Connection { scale, magnify, ..saved });
+            self.save();
+        }
+        let (width, height, scale) = self.desktop(ctx, &conn);
+        self.launch(ctx, conn, Params { width, height, scale, ..params }, Some(key));
     }
 
     fn launch(&mut self, ctx: &egui::Context, conn: Connection, params: Params, tab: Option<u64>) {
@@ -623,7 +656,7 @@ impl App {
     /// 畫清單鈕、分頁與工具鈕，回傳分頁左右兩側空白處的水平範圍。
     fn tab_bar(&mut self, ui: &mut egui::Ui) -> [egui::Rangef; 2] {
         let ctx = ui.ctx().clone();
-        let (mut select, mut close) = (None, None);
+        let (mut select, mut close, mut rescale) = (None, None, None);
         let mut blank = [egui::Rangef::NOTHING; 2];
         // 全螢幕時沒有視窗按鈕，也不能拖曳
         let (buttons, drag) = if self.fullscreen { (0.0, 0.0) } else { (3.0 * WINDOW_BUTTON, DRAG_WIDTH) };
@@ -653,6 +686,20 @@ impl App {
                         session.ctrl_alt_del();
                         self.grab_focus = true;
                     }
+                    let menu = ui.menu_button("縮放", |ui| {
+                        let (mut scale, mut magnify) = (tab.conn.scale, tab.conn.magnify);
+                        for s in std::iter::once(0).chain(SCALES) {
+                            ui.radio_value(&mut scale, s, scale_text(&ctx, s));
+                        }
+                        ui.separator();
+                        ui.add_enabled(scale != 0, egui::Checkbox::new(&mut magnify, MAGNIFY)).on_hover_text(MAGNIFY_HINT);
+                        ui.weak("變更後會重新連線，遠端的程式不會關閉。");
+                        if (scale, magnify) != (tab.conn.scale, tab.conn.magnify) {
+                            rescale = Some((scale, magnify));
+                            ui.close();
+                        }
+                    });
+                    menu.response.on_hover_text("放大或縮小遠端的文字");
                 }
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                     let area = ui.max_rect();
@@ -684,6 +731,9 @@ impl App {
                 });
             });
         });
+        if let Some((scale, magnify)) = rescale {
+            self.rescale(&ctx, scale, magnify);
+        }
         if let Some(i) = select {
             self.select(i);
         }
@@ -729,7 +779,7 @@ impl App {
         match (&tab.status, &mut tab.session) {
             (Status::Connected, Some(session)) => {
                 shortcut = ui
-                    .push_id(key, |ui| tab.view.show(ui, session, tab.conn.fit_window, grab, enabled))
+                    .push_id(key, |ui| tab.view.show(ui, session, &tab.conn, grab, enabled))
                     .inner;
                 // 第一張畫面到達前無法取得焦點，留待下一次
                 self.grab_focus |= grab && !tab.view.ready();
@@ -883,7 +933,16 @@ impl App {
                     }
                 });
                 ui.end_row();
+                ui.label("縮放比例");
+                egui::ComboBox::from_id_salt("scale").selected_text(b.scale.map_or("不變更".into(), |s| scale_text(ctx, s))).show_ui(ui, |ui| {
+                    ui.selectable_value(&mut b.scale, None, "不變更");
+                    for s in std::iter::once(0).chain(SCALES) {
+                        ui.selectable_value(&mut b.scale, Some(s), scale_text(ctx, s));
+                    }
+                });
+                ui.end_row();
                 for (label, value) in [
+                    (MAGNIFY, &mut b.magnify),
                     ("解析度跟隨視窗", &mut b.fit_window),
                     ("共用剪貼簿", &mut b.clipboard),
                     ("在本機播放聲音", &mut b.sound),
@@ -906,7 +965,8 @@ impl App {
             let changes = b.set_group
                 || b.set_username
                 || b.password_edit != PasswordEdit::Keep
-                || [b.fit_window, b.clipboard, b.sound, b.admin].iter().any(Option::is_some);
+                || b.scale.is_some()
+                || [b.fit_window, b.magnify, b.clipboard, b.sound, b.admin].iter().any(Option::is_some);
             ui.horizontal(|ui| (ui.add_enabled(changes, egui::Button::new("套用")).clicked(), ui.button("取消").clicked())).inner
         });
         if r.inner.0 {
@@ -922,6 +982,8 @@ impl App {
                     username: b.set_username.then(|| b.username.clone()),
                     password,
                     fit_window: b.fit_window,
+                    scale: b.scale,
+                    magnify: b.magnify,
                     clipboard: b.clipboard,
                     sound: b.sound,
                     admin: b.admin,
@@ -1228,6 +1290,16 @@ impl App {
                     });
                 });
                 ui.end_row();
+                ui.label("縮放比例");
+                ui.horizontal(|ui| {
+                    egui::ComboBox::from_id_salt("scale").selected_text(scale_text(ctx, c.scale)).show_ui(ui, |ui| {
+                        for s in std::iter::once(0).chain(SCALES) {
+                            ui.selectable_value(&mut c.scale, s, scale_text(ctx, s));
+                        }
+                    });
+                    ui.add_enabled(c.scale != 0, egui::Checkbox::new(&mut c.magnify, MAGNIFY)).on_hover_text(MAGNIFY_HINT);
+                });
+                ui.end_row();
                 ui.label("選項");
                 ui.vertical(|ui| {
                     ui.checkbox(&mut c.clipboard, "共用剪貼簿（文字、圖片與檔案）");
@@ -1497,6 +1569,13 @@ fn set_selected(selected: &mut BTreeSet<u64>, ids: impl IntoIterator<Item = u64>
         } else {
             selected.remove(&id);
         }
+    }
+}
+
+fn scale_text(ctx: &egui::Context, scale: u16) -> String {
+    match scale {
+        0 => format!("跟隨本機（{}%）", scale_percent(ctx.pixels_per_point())),
+        s => format!("{s}%"),
     }
 }
 

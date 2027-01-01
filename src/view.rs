@@ -7,6 +7,7 @@ use ironrdp::input::{MouseButton, MousePosition, Operation, Scancode, WheelRotat
 
 use crate::{
     keyboard::{self, Key},
+    model::Connection,
     session::{Pointer, Session, valid_size},
 };
 
@@ -113,7 +114,7 @@ impl View {
         &mut self,
         ui: &mut egui::Ui,
         session: &mut Session,
-        fit_window: bool,
+        conn: &Connection,
         grab_focus: bool,
         enabled: bool,
     ) -> Option<Shortcut> {
@@ -129,13 +130,14 @@ impl View {
         ui.painter().rect_filled(area, 0.0, Color32::BLACK);
 
         let ppp = ctx.pixels_per_point();
-        if fit_window {
-            self.request_resize(&ctx, session, area.size() * ppp, ppp);
+        let (scale, magnify) = zoom(conn, ppp);
+        if conn.fit_window {
+            self.request_resize(&ctx, session, area.size() * ppp / magnify, scale);
         }
 
         let Some(texture) = &self.texture else { return None };
         let remote = texture.resolution_vec2();
-        let rect = fit(area, remote / ppp);
+        let rect = fit(area, remote * magnify / ppp);
         let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
         ui.painter().image(texture.id(), rect, uv, Color32::WHITE);
 
@@ -247,7 +249,7 @@ impl View {
         }
     }
 
-    fn request_resize(&mut self, ctx: &egui::Context, session: &Session, pixels: Vec2, ppp: f32) {
+    fn request_resize(&mut self, ctx: &egui::Context, session: &Session, pixels: Vec2, scale: u32) {
         let size = valid_size(pixels.x, pixels.y);
         if size == self.sent_size {
             self.wanted = None;
@@ -256,7 +258,7 @@ impl View {
         // 等視窗大小穩定後才通知遠端
         match self.wanted {
             Some((s, since)) if s == size => {
-                if since.elapsed() >= RESIZE_DELAY && session.resize(size.0, size.1, scale_percent(ppp)) {
+                if since.elapsed() >= RESIZE_DELAY && session.resize(size.0, size.1, scale) {
                     self.sent_size = size;
                     self.wanted = None;
                 } else {
@@ -273,6 +275,15 @@ impl View {
 
 pub fn scale_percent(ppp: f32) -> u32 {
     (ppp * 100.0).round().clamp(100.0, 500.0) as u32
+}
+
+/// 要求遠端使用的縮放百分比，以及在本機把畫面放大的倍率。
+pub fn zoom(conn: &Connection, ppp: f32) -> (u32, f32) {
+    match conn.scale {
+        0 => (scale_percent(ppp), 1.0),
+        percent if conn.magnify => (100, f32::from(percent) / 100.0),
+        percent => (percent.into(), 1.0),
+    }
 }
 
 /// 置中；放不下時等比例縮小，但不放大。對齊整數點以保持文字清晰。
@@ -356,6 +367,16 @@ mod tests {
         let area = Rect::from_min_size(Pos2::new(10.0, 20.0), Vec2::new(100.0, 100.0));
         assert_eq!(fit(area, Vec2::new(50.0, 20.0)), Rect::from_min_size(Pos2::new(35.0, 60.0), Vec2::new(50.0, 20.0)));
         assert_eq!(fit(area, Vec2::new(200.0, 100.0)), Rect::from_min_size(Pos2::new(10.0, 45.0), Vec2::new(100.0, 50.0)));
+    }
+
+    #[test]
+    fn zoom_is_done_by_host_or_locally() {
+        let zoom = |scale, magnify| zoom(&Connection { scale, magnify, ..Default::default() }, 1.25);
+        assert_eq!(zoom(0, false), (125, 1.0));
+        assert_eq!(zoom(0, true), (125, 1.0));
+        assert_eq!(zoom(150, false), (150, 1.0));
+        // 主機也縮放的話會放大兩次
+        assert_eq!(zoom(150, true), (100, 1.5));
     }
 
     #[test]

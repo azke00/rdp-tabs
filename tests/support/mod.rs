@@ -101,7 +101,7 @@ impl RdpServerInputHandler for Input {
     }
 }
 
-struct Display(Arc<Mutex<DesktopSize>>);
+struct Display(Arc<Mutex<DesktopSize>>, Log);
 
 struct Updates {
     size: DesktopSize,
@@ -172,6 +172,7 @@ impl RdpServerDisplay for Display {
     fn request_layout(&mut self, layout: ironrdp_displaycontrol::pdu::DisplayControlMonitorLayout) {
         if let Some(m) = layout.monitors().first() {
             let (w, h) = m.dimensions();
+            self.1.lock().unwrap().push(format!("Layout {w}x{h} {:?}", m.desktop_scale_factor()));
             *self.0.lock().unwrap() = DesktopSize { width: w as u16, height: h as u16 };
         }
     }
@@ -185,7 +186,7 @@ pub fn spawn(addr: SocketAddr) -> (SocketAddr, Log) {
 
 pub fn spawn_with(addr: SocketAddr, clipboard: Clipboard) -> (SocketAddr, Log) {
     let log = Log::default();
-    let input = Input(Arc::clone(&log));
+    let (input, layouts) = (Input(Arc::clone(&log)), Arc::clone(&log));
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let dir = std::env::temp_dir().join(format!("rdptabs-cert-{}-{:?}", std::process::id(), std::thread::current().id()));
@@ -204,7 +205,7 @@ pub fn spawn_with(addr: SocketAddr, clipboard: Clipboard) -> (SocketAddr, Log) {
                 .with_addr(addr)
                 .with_hybrid(identity.make_acceptor().unwrap(), identity.pub_key)
                 .with_input_handler(input)
-                .with_display_handler(Display(size))
+                .with_display_handler(Display(size, layouts))
                 .with_cliprdr_factory(Some(Box::new(clipboard)))
                 .build();
             server.set_credentials(Some(Credentials { username: USER.into(), password: PASSWORD.into(), domain: None }));

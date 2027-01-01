@@ -8,10 +8,13 @@ use std::{
     time::{Duration, Instant},
 };
 
+use eframe::egui;
 use ironrdp::input::{MouseButton, MousePosition, Operation, Scancode};
 use rdp_tabs::{
+    model::Connection,
     session::{Event, Params, Pointer, Session},
     trust::TrustStore,
+    view::View,
 };
 
 const TIMEOUT: Duration = Duration::from_secs(15);
@@ -143,6 +146,42 @@ fn full_session() {
 
     drop(s);
     connected(&f.start(support::PASSWORD));
+}
+
+/// 由主機縮放時送出比例；由本機放大時改為要求較小的桌面並鋪滿整個區域，且滑鼠位置要換算回去。
+#[test]
+fn scaled_view() {
+    let f = Fixture::new("scale");
+    let fingerprint = certificate(&f, &f.start(support::PASSWORD));
+    let pos = egui::pos2(1650.0, 1050.0);
+    let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    for (magnify, (w, h), layout, click) in [
+        (false, (1800, 1200), "Layout 1800x1200 Some(150)", "Button { x: 1650, y: 1050, button: Left, pressed: true }"),
+        (true, (1200, 800), "Layout 1200x800 Some(100)", "Button { x: 1100, y: 700, button: Left, pressed: true }"),
+    ] {
+        let mut s = f.start_with(support::PASSWORD, Some(fingerprint.clone()));
+        connected(&s);
+        let ctx = egui::Context::default();
+        let mut view = View::new((800, 600));
+        let conn = Connection { scale: 150, magnify, ..Default::default() };
+        let mut frame = |s: &mut Session, events: Vec<egui::Event>| {
+            let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1800.0, 1200.0)));
+            let mut output = ctx.run_ui(egui::RawInput { screen_rect, events, ..Default::default() }, |ui| {
+                view.show(ui, s, &conn, false, true);
+            });
+            // 沒有顯示卡可上傳，必須明確捨棄
+            output.textures_delta.clear();
+        };
+        let has = |needle: &str| f.log.lock().unwrap().iter().any(|l| l.contains(needle));
+        wait(layout, || {
+            frame(&mut s, Vec::new());
+            has(layout) && shows_pattern(&s, w, h)
+        });
+        frame(&mut s, vec![egui::Event::PointerMoved(pos)]);
+        frame(&mut s, vec![button(true)]);
+        frame(&mut s, vec![button(false)]);
+        wait(click, || has(click));
+    }
 }
 
 #[test]
