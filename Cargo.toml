@@ -8,7 +8,7 @@ description = "內嵌分頁式 RDP 連線管理工具"
 aes-gcm = "0.11"
 anyhow = "1"
 argon2 = { version = "0.6", default-features = false, features = ["alloc"] }
-eframe = { version = "0.38.1", default-features = false, features = ["clipboard", "default_fonts", "wgpu"] }
+eframe = { version = "0.38.1", default-features = false, features = ["clipboard", "default_fonts", "wgpu_no_default_features"] }
 getrandom = "0.4"
 ironrdp = { version = "0.19", features = ["input", "cliprdr", "pdu", "connector", "session", "graphics"] }
 # 選用 rustls 後端才有憑證確認回呼；實際交握由 vendor/ironrdp-tls 改用 Schannel
@@ -31,6 +31,8 @@ windows-sys = { version = "0.61", features = [
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
+# 只編入 DirectX 12 後端（Windows 10／11 內建，沒有顯示卡時用軟體繪圖），省下 Vulkan 與 OpenGL 的體積
+wgpu = { version = "30", default-features = false, features = ["std", "parking_lot", "dx12", "wgsl"] }
 winit = { version = "0.30", default-features = false, features = ["rwh_06"] }
 
 [dev-dependencies]
@@ -50,9 +52,47 @@ winresource = { version = "0.1", default-features = false }
 [profile.dev.package."*"]
 opt-level = 2
 
+# 以縮小 exe 為主：大部分程式碼只在啟動或連線時執行。
+# 不使用 panic = "abort"，否則單一連線出錯會讓整個程式結束，而不是只斷掉那個分頁。
 [profile.release]
-lto = "thin"
+lto = "fat"
+codegen-units = 1
+opt-level = "s"
 strip = true
+
+# 解碼畫面、繪圖、音訊與加密持續執行，維持速度優先
+[profile.release.package]
+aes.opt-level = 3
+aes-gcm.opt-level = 3
+argon2.opt-level = 3
+aws-lc-sys.opt-level = 3
+blake2.opt-level = 3
+bytemuck.opt-level = 3
+ecolor.opt-level = 3
+egui.opt-level = 3
+egui-wgpu.opt-level = 3
+emath.opt-level = 3
+epaint.opt-level = 3
+fearless_simd.opt-level = 3
+ghash.opt-level = 3
+ironrdp-bulk.opt-level = 3
+ironrdp-client.opt-level = 3
+ironrdp-core.opt-level = 3
+ironrdp-egfx.opt-level = 3
+ironrdp-egfx-native.opt-level = 3
+ironrdp-graphics.opt-level = 3
+ironrdp-pdu.opt-level = 3
+ironrdp-rdpsnd-native.opt-level = 3
+ironrdp-session.opt-level = 3
+libopus_sys.opt-level = 3
+memchr.opt-level = 3
+opus2.opt-level = 3
+polyval.opt-level = 3
+rc4.opt-level = 3
+rdp-tabs.opt-level = 3
+vello_common.opt-level = 3
+vello_cpu.opt-level = 3
+yuv.opt-level = 3
 
 [patch.crates-io]
 ironrdp-tls = { path = "vendor/ironrdp-tls" }

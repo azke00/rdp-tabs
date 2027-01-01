@@ -14,6 +14,9 @@ cargo run --release
 執行檔位於 `target\release\rdp-tabs.exe`，已包含 VC++ 執行階段，複製單一檔案到其他 64 位元的
 Windows 10／11 即可使用（N 版需要另外安裝 Media Feature Pack）。
 
+release 版以縮小 exe 為主（設定在 `Cargo.toml` 的 `[profile.release]`），完整編譯需要數分鐘；平常開發請用 `cargo run`。
+畫面只用 Windows 內建的 DirectX 12 繪製，不含 Vulkan 與 OpenGL。
+
 編譯音訊元件需要 CMake；`.cargo/config.toml` 已指向 Visual Studio 2026 Build Tools 附帶的版本，
 換電腦編譯時請修改該路徑，或設定環境變數 `CMAKE`。
 
