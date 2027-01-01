@@ -686,7 +686,13 @@ impl App {
                         session.ctrl_alt_del();
                         self.grab_focus = true;
                     }
-                    let menu = ui.menu_button("縮放", |ui| {
+                    let text = match tab.conn.scale {
+                        0 => "縮放".to_owned(),
+                        // 視窗太窄時把空間留給分頁與拖曳視窗的空白處
+                        s if ui.available_width() < MIN_TABS_WIDTH => format!("{s}%"),
+                        s => format!("縮放 {s}%"),
+                    };
+                    let menu = ui.menu_button(text, |ui| {
                         let (mut scale, mut magnify) = (tab.conn.scale, tab.conn.magnify);
                         for s in std::iter::once(0).chain(SCALES) {
                             ui.radio_value(&mut scale, s, scale_text(&ctx, s));
