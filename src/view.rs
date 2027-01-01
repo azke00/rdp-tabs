@@ -54,6 +54,9 @@ impl From<&Pointer> for Cursor {
     }
 }
 
+/// 遠端桌面的解析度與縮放百分比。
+pub type Desktop = ((u16, u16), u32);
+
 #[derive(Default)]
 pub struct View {
     texture: Option<TextureHandle>,
@@ -63,14 +66,25 @@ pub struct View {
     had_focus: bool,
     /// 目前從遠端畫面內按下、尚未放開的滑鼠按鍵數
     buttons_down: u32,
+    /// 已向主機要求的解析度與縮放百分比
+    asked: Desktop,
+    /// 實際送出的解析度，見 [`nudge`]
     sent_size: (u16, u16),
-    wanted: Option<((u16, u16), Instant)>,
+    wanted: Option<(Desktop, Instant)>,
     wheel: Vec2,
 }
 
 impl View {
-    pub fn new(initial: (u16, u16)) -> Self {
-        Self { sent_size: initial, ..Default::default() }
+    /// 每次連上時呼叫。引擎自行重新連線時用的是連線當初的設定，之後的變更要再送一次。
+    pub fn connected(&mut self, desktop: Desktop) {
+        self.asked = desktop;
+        self.sent_size = desktop.0;
+        self.wanted = None;
+    }
+
+    /// 最後一次送給主機的解析度與縮放百分比。
+    pub fn sent(&self) -> Desktop {
+        (self.sent_size, self.asked.1)
     }
 
     pub fn set_pointer(&mut self, pointer: Pointer) {
@@ -131,9 +145,12 @@ impl View {
 
         let ppp = ctx.pixels_per_point();
         let (scale, magnify) = zoom(conn, ppp);
-        if conn.fit_window {
-            self.request_resize(&ctx, session, area.size() * ppp / magnify, scale);
-        }
+        let pixels = if conn.fit_window {
+            area.size() * ppp / magnify
+        } else {
+            Vec2::new(conn.width.into(), conn.height.into())
+        };
+        self.request_resize(&ctx, session, (valid_size(pixels.x, pixels.y), scale));
 
         let Some(texture) = &self.texture else { return None };
         let remote = texture.resolution_vec2();
@@ -249,16 +266,17 @@ impl View {
         }
     }
 
-    fn request_resize(&mut self, ctx: &egui::Context, session: &Session, pixels: Vec2, scale: u32) {
-        let size = valid_size(pixels.x, pixels.y);
-        if size == self.sent_size {
+    fn request_resize(&mut self, ctx: &egui::Context, session: &Session, desktop: Desktop) {
+        if desktop == self.asked {
             self.wanted = None;
             return;
         }
         // 等視窗大小穩定後才通知遠端
         match self.wanted {
-            Some((s, since)) if s == size => {
+            Some((d, since)) if d == desktop => {
+                let (size, scale) = (nudge(desktop.0, self.sent_size), desktop.1);
                 if since.elapsed() >= RESIZE_DELAY && session.resize(size.0, size.1, scale) {
+                    self.asked = desktop;
                     self.sent_size = size;
                     self.wanted = None;
                 } else {
@@ -266,10 +284,21 @@ impl View {
                 }
             }
             _ => {
-                self.wanted = Some((size, Instant::now()));
+                self.wanted = Some((desktop, Instant::now()));
                 ctx.request_repaint_after(RESIZE_DELAY);
             }
         }
+    }
+}
+
+/// 只有比例改變時，主機不一定會回應，引擎等不到就會重新連線。
+/// 讓高度差 1 像素，主機就必須重設畫面，新的比例也一併生效。
+fn nudge(size: (u16, u16), sent: (u16, u16)) -> (u16, u16) {
+    match size {
+        _ if size != sent => size,
+        // 200 是允許的最小高度
+        (w, 200) => (w, 201),
+        (w, h) => (w, h - 1),
     }
 }
 
@@ -377,6 +406,14 @@ mod tests {
         assert_eq!(zoom(150, false), (150, 1.0));
         // 主機也縮放的話會放大兩次
         assert_eq!(zoom(150, true), (100, 1.5));
+    }
+
+    #[test]
+    fn same_size_is_nudged() {
+        assert_eq!(nudge((800, 600), (1024, 768)), (800, 600));
+        assert_eq!(nudge((800, 600), (800, 600)), (800, 599));
+        assert_eq!(nudge((800, 600), (800, 599)), (800, 600));
+        assert_eq!(nudge((200, 200), (200, 200)), (200, 201));
     }
 
     #[test]

@@ -57,7 +57,7 @@ struct CertPrompt {
 struct Tab {
     key: u64,
     conn: Connection,
-    /// 確認憑證後用來重新連線
+    /// 引擎自行重新連線時用的設定，也用於確認憑證後重新連線
     params: Params,
     status: Status,
     session: Option<Session>,
@@ -369,24 +369,31 @@ impl App {
         (width, height, scale)
     }
 
-    /// 變更目前分頁的縮放比例並記住。解析度不變而只改比例時，引擎可能等不到主機回應，
-    /// 逾時後又以舊的比例連線，因此一律以新的比例重新連線。
-    fn rescale(&mut self, ctx: &egui::Context, scale: u16, magnify: bool) {
+    /// 變更目前分頁的縮放比例並記住。連線不中斷，由 [`View`] 通知主機。
+    fn rescale(&mut self, scale: u16, magnify: bool) {
         let Some(tab) = self.tabs.get_mut(self.active) else { return };
-        // 先中斷舊連線，兩者才不會同時使用剪貼簿
-        tab.session = None;
         (tab.conn.scale, tab.conn.magnify) = (scale, magnify);
-        let (key, conn, params) = (tab.key, tab.conn.clone(), tab.params.clone());
-        if let Some(saved) = self.store.get(conn.id).cloned() {
+        self.grab_focus = true;
+        if let Some(saved) = self.store.get(tab.conn.id).cloned() {
             self.store.upsert(Connection { scale, magnify, ..saved });
             self.save();
         }
+    }
+
+    /// 主機無法在連線中改變比例時，以新的比例重新連線。
+    fn relaunch(&mut self, ctx: &egui::Context, index: usize) {
+        let tab = &mut self.tabs[index];
+        // 先中斷舊連線，兩者才不會同時使用剪貼簿
+        tab.session = None;
+        let (key, conn, params) = (tab.key, tab.conn.clone(), tab.params.clone());
         let (width, height, scale) = self.desktop(ctx, &conn);
+        // 等待期間可能已切換到其他分頁
+        let active = self.active;
         self.launch(ctx, conn, Params { width, height, scale, ..params }, Some(key));
+        self.active = active;
     }
 
     fn launch(&mut self, ctx: &egui::Context, conn: Connection, params: Params, tab: Option<u64>) {
-        let size = (params.width, params.height);
         let wake = ctx.clone();
         let result = Session::start(self.runtime.handle(), params.clone(), Arc::clone(&self.trust), move || wake.request_repaint());
         let (status, session) = match result {
@@ -395,7 +402,7 @@ impl App {
         };
         let index = tab.and_then(|k| self.tabs.iter().position(|t| t.key == k));
         let key = index.map_or(self.next_key, |i| self.tabs[i].key);
-        let new = Tab { key, conn, params, status, session, view: View::new(size), cert: None };
+        let new = Tab { key, conn, params, status, session, view: View::default(), cert: None };
         match index {
             Some(i) => {
                 self.tabs[i] = new;
@@ -450,13 +457,25 @@ impl App {
         ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(on));
     }
 
-    fn poll(&mut self) {
-        for tab in &mut self.tabs {
+    fn poll(&mut self, ctx: &egui::Context) {
+        let mut relaunch = Vec::new();
+        for (i, tab) in self.tabs.iter_mut().enumerate() {
             let Some(session) = &tab.session else { continue };
             let (mut ended, mut cert) = (false, None);
             while let Ok(event) = session.events.try_recv() {
                 match event {
-                    Event::Connected => tab.status = Status::Connected,
+                    Event::Connected => {
+                        tab.status = Status::Connected;
+                        tab.view.connected(((tab.params.width, tab.params.height), tab.params.scale));
+                    }
+                    Event::ResizeFallback => {
+                        let (size, scale) = tab.view.sent();
+                        if scale == tab.params.scale {
+                            (tab.params.width, tab.params.height) = size;
+                        } else {
+                            relaunch.push(i);
+                        }
+                    }
                     Event::Reconnecting { attempt, max } => tab.status = Status::Reconnecting(attempt, max),
                     Event::Pointer(p) => tab.view.set_pointer(p),
                     Event::Certificate { server, fingerprint, reason, changed } => {
@@ -471,6 +490,12 @@ impl App {
             if ended || cert.is_some() {
                 tab.session = None;
                 tab.cert = cert;
+            }
+        }
+        for i in relaunch {
+            // 已經結束的連線留給使用者決定要不要重新連線
+            if self.tabs[i].session.is_some() {
+                self.relaunch(ctx, i);
             }
         }
     }
@@ -699,7 +724,7 @@ impl App {
                         }
                         ui.separator();
                         ui.add_enabled(scale != 0, egui::Checkbox::new(&mut magnify, MAGNIFY)).on_hover_text(MAGNIFY_HINT);
-                        ui.weak("變更後會重新連線，遠端的程式不會關閉。");
+                        ui.weak("連線不會中斷；主機不支援時會自動重新連線。");
                         if (scale, magnify) != (tab.conn.scale, tab.conn.magnify) {
                             rescale = Some((scale, magnify));
                             ui.close();
@@ -738,7 +763,7 @@ impl App {
             });
         });
         if let Some((scale, magnify)) = rescale {
-            self.rescale(&ctx, scale, magnify);
+            self.rescale(scale, magnify);
         }
         if let Some(i) = select {
             self.select(i);
@@ -1683,7 +1708,7 @@ fn cert_prompt(ui: &mut egui::Ui, tab: &mut Tab, trust: &TrustStore, message: &m
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        self.poll();
+        self.poll(&ctx);
         if !self.fullscreen {
             let bar = Panel::top("tabs").show(ui, |ui| self.tab_bar(ui));
             let row = bar.response.rect;

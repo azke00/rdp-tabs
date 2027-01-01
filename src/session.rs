@@ -55,6 +55,8 @@ pub struct Params {
 pub enum Event {
     Connected,
     Reconnecting { attempt: u32, max: u32 },
+    /// 主機無法在連線中改變解析度或比例，引擎即將以新的解析度、但仍是原本的比例重新連線。
+    ResizeFallback,
     /// 憑證需要使用者確認，此連線已中斷。接受後以 [`Params::accepted`] 重新連線；
     /// 不在交握途中等待，否則主機會因逾時而重設連線。
     Certificate { server: String, fingerprint: String, reason: String, changed: bool },
@@ -255,7 +257,7 @@ impl Session {
         self.chord(&[Scancode::from_u8(true, 0x5B)]);
     }
 
-    /// 要求遠端改變解析度。佇列已滿時回傳 false，稍後再試。
+    /// 要求遠端改變解析度與縮放百分比。佇列已滿時回傳 false，稍後再試。
     pub fn resize(&self, width: u16, height: u16, scale_factor: u32) -> bool {
         self.input
             .try_send(RdpInputEvent::Resize { width, height, scale_factor, physical_size: None })
@@ -365,6 +367,7 @@ async fn forward(
                 let _ = response.send(AutoReconnectDecision::Continue);
                 Event::Reconnecting { attempt, max }
             }
+            RdpOutputEvent::DisplayResizeFallback(_) => Event::ResizeFallback,
             RdpOutputEvent::PointerDefault => Event::Pointer(Pointer::Default),
             RdpOutputEvent::PointerHidden => Event::Pointer(Pointer::Hidden),
             RdpOutputEvent::PointerBitmap(p) => Event::Pointer(Pointer::Bitmap(p)),
